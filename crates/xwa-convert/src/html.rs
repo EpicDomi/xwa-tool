@@ -621,12 +621,14 @@ fn appendix_entries(root: NodeRef<'_, Node>, referenced: bool) -> HashSet<NodeId
         .rposition(|n| prose(n) || cited(n))
         .map_or(0, |i| i + 1);
     if !referenced {
+        // Its last section, unless that has prose of its own: then it is
+        // text ("Dover: Town & Pier 1598873" under a paragraph about them).
         let heading = |n: &NodeRef<'_, Node>| {
             element(n).is_some_and(|e| matches!(e.name(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6"))
         };
         match nodes.iter().rposition(heading) {
-            Some(i) => start = start.max(i + 1),
-            None => return HashSet::new(),
+            Some(i) if i + 1 >= start => start = i + 1,
+            _ => return HashSet::new(),
         }
     }
     nodes[start..]
@@ -3169,6 +3171,21 @@ mod more_tests {
                     Block::TableRef(_)
                 ] if items.len() == 2
             ),
+            "{body:?}"
+        );
+
+        // A last section with prose of its own is text, and keeps its
+        // links.
+        let body = format!(
+            r#"<div class="mw-heading mw-heading2"><h2 id="Relations">Relations</h2></div>
+            <p>The harbour's routes are mapped as relations, one for the town and the pier and one for the river walk along the docks.</p>
+            <ul><li>Town &amp; Pier {town}</li><li>River {river}</li></ul>"#,
+            town = ext("1598873"),
+            river = ext("1598874"),
+        );
+        let body = run(&body).article.body;
+        assert!(
+            matches!(&body[..], [Block::Heading { .. }, Block::Para(_), Block::List { items, .. }] if items.len() == 2),
             "{body:?}"
         );
 
