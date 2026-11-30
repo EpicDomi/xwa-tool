@@ -7,7 +7,7 @@
 //! lists of external links. Section headings left empty by that are
 //! removed, so "References" and "External links" disappear in any language.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use ego_tree::{NodeId, NodeRef};
 use scraper::node::Element;
@@ -142,6 +142,7 @@ pub fn extract(
         in_cell: 0,
         appendix: appendix_entries(root, referenced),
         referenced,
+        title_coords: None,
         images: Vec::new(),
         image_slots: HashMap::new(),
         text_px,
@@ -152,7 +153,12 @@ pub fn extract(
     };
     cx.flow_children(root, &mut flow);
     flow.flush();
-    let (body, anchors, kept) = drop_empty_headings(flow.blocks, flow.anchors, &flow.left_out);
+    let (mut body, mut anchors, kept) =
+        drop_empty_headings(flow.blocks, flow.anchors, &flow.left_out);
+    if let Some(run) = cx.title_coords.take() {
+        body.insert(0, Block::Para(run));
+        anchors.insert(0, None);
+    }
 
     // Number the remaining top-level headings as the table of contents does,
     // and find each named place's section. The anchors headings get by rule
@@ -365,8 +371,9 @@ fn is_chrome(e: &Element) -> bool {
         // The edit link of an excerpt's note ("This section is an excerpt
         // from ... [edit]").
         "mw-editsection-like",
-        // Coordinates Wikipedia shows only beside the title, and the " / "
-        // between a coordinate's two forms, of which one is kept.
+        // Coordinates Wikipedia shows only beside the title (kept apart,
+        // for the top), and the " / " between a coordinate's two forms, of
+        // which one is kept.
         "geo-inline-hidden",
         "geo-multi-punct",
         // "Media related to ... at Wikimedia Commons".
@@ -586,13 +593,14 @@ fn introduced(n: NodeRef<'_, Node>, li: NodeRef<'_, Node>) -> bool {
         })
 }
 
-/// The list entries after the article's last paragraph of prose: its
-/// appendix, where "External links" ("Weblinks", "Liens externes", ...) is
-/// in every language, with the references and "See also". In a page without
+/// The list entries after the article's last paragraph of prose and last
+/// footnote mark: its appendix, where "External links" ("Weblinks",
+/// "Liens externes", ...) is. Each comes with whether it is after the list
+/// of references too. In a page without
 /// references only its last section counts: in Wikivoyage or the
 /// OpenStreetMap wiki, links to other websites are places to go, or what a
 /// page lists ("Software libraries"), in any section.
-fn appendix_entries(root: NodeRef<'_, Node>, referenced: bool) -> HashSet<NodeId> {
+fn appendix_entries(root: NodeRef<'_, Node>, referenced: bool) -> HashMap<NodeId, bool> {
     let nodes: Vec<_> = root.descendants().collect();
     // A paragraph of the text itself, rather than one in a list, a table or
     // a box, or a line introducing links ("Official websites:").
@@ -620,7 +628,19 @@ fn appendix_entries(root: NodeRef<'_, Node>, referenced: bool) -> HashSet<NodeId
         .iter()
         .rposition(|n| prose(n) || cited(n))
         .map_or(0, |i| i + 1);
-    if !referenced {
+    // Where the list of references ends. Before it come the article's own
+    // lists, of works, awards or places ("Works by Mantell"), and after it
+    // "Further reading" and "External links", except where the references
+    // come last (as in German, after "Weblinks").
+    let mut refs_end = start;
+    if referenced {
+        let refs = |n: &NodeRef<'_, Node>| {
+            element(n).is_some_and(|e| REFERENCE_LISTS.iter().any(|c| has_class(e, c)))
+        };
+        if let Some(i) = nodes.iter().rposition(refs) {
+            refs_end = refs_end.max(i + nodes[i].descendants().count());
+        }
+    } else {
         // Its last section, unless that has prose of its own: then it is
         // text ("Dover: Town & Pier 1598873" under a paragraph about them).
         let heading = |n: &NodeRef<'_, Node>| {
@@ -628,13 +648,16 @@ fn appendix_entries(root: NodeRef<'_, Node>, referenced: bool) -> HashSet<NodeId
         };
         match nodes.iter().rposition(heading) {
             Some(i) if i + 1 >= start => start = i + 1,
-            _ => return HashSet::new(),
+            _ => return HashMap::new(),
         }
+        refs_end = start;
     }
-    nodes[start..]
+    nodes
         .iter()
-        .filter(|n| element(n).is_some_and(|e| e.name() == "li"))
-        .map(|n| n.id())
+        .enumerate()
+        .skip(start)
+        .filter(|(_, n)| element(n).is_some_and(|e| e.name() == "li"))
+        .map(|(i, n)| (n.id(), i >= refs_end))
         .collect()
 }
 
@@ -726,10 +749,13 @@ struct Cx<'a> {
     marks: Vec<(String, u32)>,
     /// Inside a table cell or infobox, where tables flatten to text.
     in_cell: u32,
-    /// The list entries after the last paragraph of prose.
-    appendix: HashSet<NodeId>,
+    /// The list entries after the last paragraph of prose, with whether
+    /// they come after the list of references too.
+    appendix: HashMap<NodeId, bool>,
     /// Whether the article has references, as an encyclopedia's does.
     referenced: bool,
+    /// Coordinates shown beside the title.
+    title_coords: Option<Vec<Inline>>,
     images: Vec<ImageUse>,
     /// Image key to its index in `images`.
     image_slots: HashMap<u32, u32>,
@@ -759,6 +785,9 @@ impl Cx<'_> {
         }
         if is_sidebar(e) && self.in_cell == 0 {
             self.sidebar(node);
+            return;
+        }
+        if self.title_coordinates(node, e) {
             return;
         }
         if is_chrome(e) {
@@ -1072,6 +1101,25 @@ impl Cx<'_> {
         flow.anchored(Block::Heading { level, content }, anchor);
     }
 
+    /// Coordinates Wikipedia shows only beside the title, kept for a line
+    /// of their own at the top: in the text they are hidden.
+    fn title_coordinates(&mut self, node: NodeRef<'_, Node>, e: &Element) -> bool {
+        if !has_class(e, "geo-inline-hidden") {
+            return false;
+        }
+        if self.title_coords.is_none() && self.in_cell == 0 {
+            let mut run = Vec::new();
+            for c in node.children() {
+                self.inline_node(c, &mut run);
+            }
+            normalize(&mut run);
+            if !run.is_empty() {
+                self.title_coords = Some(run);
+            }
+        }
+        true
+    }
+
     fn count_dropped(&mut self, node: NodeRef<'_, Node>, e: &Element) {
         if has_class(e, "reference") || has_class(e, "mw-ref") {
             self.stats.citations_dropped += 1;
@@ -1094,9 +1142,11 @@ impl Cx<'_> {
             // An entry that starts with a link to another website goes
             // nowhere offline, even when it names an article after it
             // ("Archived ... at the Wayback Machine"): "External links" in
-            // any language. Only in the appendix: in the text such an entry
-            // is a place to go ("TUIfly flies from Amsterdam"), and in
-            // tables and infoboxes such links are values. In an article
+            // any language. Only in the appendix, after the references
+            // (before them, only a whole list of such links goes): in the
+            // text such an entry is a place to go ("TUIfly flies from
+            // Amsterdam"), and in tables and infoboxes such links are
+            // values. In an article
             // with references, a line about the website goes with it;
             // elsewhere a description ("BrianQC – has an open C
             // level API for ...") may be the page's content, and keeps it.
@@ -1104,7 +1154,7 @@ impl Cx<'_> {
             // ("Agency for Toxic Substances and Disease Registry: Chlorine").
             let say = if self.referenced { 200 } else { 40 };
             if self.in_cell == 0
-                && self.appendix.contains(&child.id())
+                && self.appendix.get(&child.id()) == Some(&true)
                 && (is_external_entry(child, say)
                     || self.referenced && links_only_elsewhere(child, 80))
             {
@@ -1611,6 +1661,9 @@ impl Cx<'_> {
             Node::Element(e) => e,
             _ => return,
         };
+        if self.title_coordinates(node, e) {
+            return;
+        }
         if is_chrome(e) {
             self.count_dropped(node, e);
             return;
@@ -1986,7 +2039,7 @@ fn count_images(node: NodeRef<'_, Node>) -> u64 {
 
 /// A list whose every item is a citation, or an external link in the
 /// appendix: a bibliography or an "External links" section.
-fn is_link_or_citation_list(list: NodeRef<'_, Node>, appendix: &HashSet<NodeId>) -> bool {
+fn is_link_or_citation_list(list: NodeRef<'_, Node>, appendix: &HashMap<NodeId, bool>) -> bool {
     let mut items = 0;
     for (li, le) in child_elements(list) {
         if le.name() != "li" {
@@ -2006,7 +2059,7 @@ fn is_link_or_citation_list(list: NodeRef<'_, Node>, appendix: &HashSet<NodeId>)
                 _ => {}
             }
         }
-        if !(citation || (external && !internal && appendix.contains(&li.id()))) {
+        if !(citation || (external && !internal && appendix.contains_key(&li.id()))) {
             return false;
         }
     }
@@ -3041,6 +3094,9 @@ mod more_tests {
         assert_eq!(
             x.article.body,
             vec![
+                // Coordinates shown beside the title come first, on their
+                // own.
+                Block::Para(vec![text("90°S 0°E")]),
                 Block::Para(vec![styled(
                     Style::Italic,
                     vec![text("This section is an excerpt from Goodreads.")]
@@ -3096,8 +3152,10 @@ mod more_tests {
             "{names:?}"
         );
 
-        // In the text, before its last paragraph of prose or footnote
-        // mark, such an entry is a place to go or a point made, and stays. After it, a bold sentence is content,
+        // In the text, before its last paragraph of prose or footnote mark,
+        // such an entry is a place to go or a point made, and stays. Before
+        // the list of references, so is a work: only a list of nothing but
+        // links to other websites goes there. After it, a bold sentence is content,
         // not a label, and keeps its heading.
         let body = format!(
             r#"<div class="mw-heading mw-heading2"><h2 id="By_plane">By plane</h2></div>
@@ -3105,12 +3163,17 @@ mod more_tests {
             <div class="mw-heading mw-heading2"><h2 id="Go_next">Go next</h2></div>
             <p>Ferries leave the harbour every hour in summer and twice a day in winter, weather permitting, from the quay.</p>
             <ul><li>{tmf}: tests cycle temperature and strain in two limiting modes.<sup class="mw-ref reference"><a href='#cite_note-1'>[1]</a></sup></li></ul>
+            <div class="mw-heading mw-heading2"><h2 id="Works">Works</h2></div>
+            <ul><li><i>{medals}</i>. 2 vols, 1844.</li><li><i>{wonders}</i>. <a rel="mw:WikiLink" href="./Relfe">Relfe</a>, 1838.</li></ul>
+            <div class="mw-heading mw-heading2"><h2 id="References">References</h2></div>
+            <div class="mw-references-wrap"><ol class="mw-references references"><li>A source</li></ol></div>
             <div class="mw-heading mw-heading2"><h2 id="Contact">Contact</h2></div>
             <p><b>Call 112 in an emergency.</b></p>
-            <ul><li>{office}</li></ul>
-            <div class="mw-references-wrap"><ol class="mw-references references"><li>A source</li></ol></div>"#,
+            <ul><li>{office}</li></ul>"#,
             tui = ext("TUIfly"),
             tmf = ext("TMF loading"),
+            medals = ext("The Medals of Creation"),
+            wonders = ext("The Wonders of Geology"),
             office = ext("Tourist office"),
         );
         let lines: Vec<String> = run(&body)
@@ -3135,6 +3198,8 @@ mod more_tests {
                 "# Go next",
                 "Ferries leave the harbour every hour in summer and twice a day in winter, weather permitting, from the quay.",
                 "- TMF loading: tests cycle temperature and strain in two limiting modes.",
+                "# Works",
+                "- The Medals of Creation. 2 vols, 1844.",
                 "# Contact",
                 "Call 112 in an emergency.",
             ],
