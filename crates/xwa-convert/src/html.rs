@@ -1008,6 +1008,16 @@ impl Cx<'_> {
                 } else {
                     for (c, ce) in child_elements(node) {
                         if has_class(ce, "hidden-title") {
+                            // A title of lists or paragraphs keeps their
+                            // shape ("- Mathematical functions."); a line
+                            // of text is bold, as the box shows it.
+                            if c.descendants().any(|d| {
+                                element(&d)
+                                    .is_some_and(|e| matches!(e.name(), "ul" | "ol" | "dl" | "p"))
+                            }) {
+                                self.flow_children(c, flow);
+                                continue;
+                            }
                             let mut run = Vec::new();
                             self.inline_children(c, &mut run);
                             normalize(&mut run);
@@ -3404,6 +3414,23 @@ mod more_tests {
                 items
             );
         }
+    }
+
+    #[test]
+    fn a_collapsible_box_titled_with_a_list_keeps_the_list() {
+        // Beryl May Dent's list of her program's features: each a box whose
+        // title is a list entry, its details inside.
+        let x = run(
+            r#"<div class="hidden-begin mw-collapsible"><div class="hidden-title"><div><ul><li><span class="nobold"><i>Mathematical functions</i>.</span></li></ul></div></div><div class="hidden-content mw-collapsible-content"><ul><li>Exponential.</li></ul></div></div>"#,
+        );
+        assert!(
+            matches!(
+                &x.article.body[..],
+                [Block::List { .. }, Block::List { .. }]
+            ),
+            "{:?}",
+            x.article.body
+        );
     }
 
     #[test]
