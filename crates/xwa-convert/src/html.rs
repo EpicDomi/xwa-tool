@@ -371,10 +371,7 @@ fn is_chrome(e: &Element) -> bool {
         // The edit link of an excerpt's note ("This section is an excerpt
         // from ... [edit]").
         "mw-editsection-like",
-        // Coordinates Wikipedia shows only beside the title (kept apart,
-        // for the top), and the " / " between a coordinate's two forms, of
-        // which one is kept.
-        "geo-inline-hidden",
+        // The " / " between a coordinate's two forms, of which one is kept.
         "geo-multi-punct",
         // "Media related to ... at Wikimedia Commons".
         "sister-inline",
@@ -1102,12 +1099,13 @@ impl Cx<'_> {
     }
 
     /// Coordinates Wikipedia shows only beside the title, kept for a line
-    /// of their own at the top: in the text they are hidden.
+    /// of their own at the top: in the text they are hidden. In an infobox,
+    /// where they are its "Coordinates" row, they stay in place.
     fn title_coordinates(&mut self, node: NodeRef<'_, Node>, e: &Element) -> bool {
-        if !has_class(e, "geo-inline-hidden") {
+        if !has_class(e, "geo-inline-hidden") || self.in_cell > 0 {
             return false;
         }
-        if self.title_coords.is_none() && self.in_cell == 0 {
+        if self.title_coords.is_none() {
             let mut run = Vec::new();
             for c in node.children() {
                 self.inline_node(c, &mut run);
@@ -3252,6 +3250,18 @@ mod more_tests {
         assert!(
             matches!(&body[..], [Block::Heading { .. }, Block::Para(_), Block::List { items, .. }] if items.len() == 2),
             "{body:?}"
+        );
+
+        // Coordinates shown beside the title stay in an infobox's row, and
+        // are not repeated at the top.
+        let x = run(
+            r#"<table class="infobox"><tr><th>Coordinates</th><td><span class="geo-inline-hidden"><span class="geo-default">34.056°N 118.243°W</span></span></td></tr></table>"#,
+        );
+        let shown = xwa_format::text::article_text(&x.article, &|_| None);
+        assert!(shown.contains("Coordinates: 34.056°N 118.243°W"), "{shown}");
+        assert!(
+            !matches!(x.article.body.first(), Some(Block::Para(_))),
+            "{shown}"
         );
 
         // In an article, a box of identifiers is data: its rows say what
