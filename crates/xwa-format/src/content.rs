@@ -1538,6 +1538,108 @@ pub fn decode_article(payload: &[u8]) -> Result<Article> {
 }
 
 /// Calls `f(target, place)` for every link in the article, in document
+/// Keeps `a` within the nesting this format allows: at most `MAX_DEPTH`
+/// styles and links open at once, and lists and quotes at most `MAX_DEPTH`
+/// deep. A style inside the same style adds nothing and goes (a page's
+/// 137 unclosed `<sup>`s); deeper styles, links, lists and quotes give up
+/// their wrapper and keep their content.
+pub fn fit_nesting(a: &mut Article) {
+    fn run(list: &mut Vec<Inline>) {
+        fn fit(list: Vec<Inline>, open: &mut Vec<Option<Style>>, out: &mut Vec<Inline>) {
+            for i in list {
+                match i {
+                    Inline::Styled(s, c) => {
+                        if open.contains(&Some(s)) || open.len() >= MAX_DEPTH {
+                            fit(c, open, out);
+                        } else {
+                            open.push(Some(s));
+                            let mut inner = Vec::new();
+                            fit(c, open, &mut inner);
+                            open.pop();
+                            out.push(Inline::Styled(s, inner));
+                        }
+                    }
+                    Inline::Link {
+                        article,
+                        place,
+                        content,
+                    } => {
+                        if open.len() >= MAX_DEPTH {
+                            fit(content, open, out);
+                        } else {
+                            open.push(None);
+                            let mut inner = Vec::new();
+                            fit(content, open, &mut inner);
+                            open.pop();
+                            out.push(Inline::Link {
+                                article,
+                                place,
+                                content: inner,
+                            });
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(list.len());
+        fit(std::mem::take(list), &mut Vec::new(), &mut out);
+        *list = out;
+    }
+    fn blocks(list: &mut Vec<Block>, depth: usize) {
+        let mut out = Vec::with_capacity(list.len());
+        for mut b in std::mem::take(list) {
+            match &mut b {
+                Block::Para(c)
+                | Block::Heading { content: c, .. }
+                | Block::Figure { caption: c, .. } => run(c),
+                Block::Gallery(items) => items.iter_mut().for_each(|(_, c)| run(c)),
+                Block::Tree(t) => t.for_each_run_mut(&mut run),
+                Block::List { items, .. } if depth >= MAX_DEPTH => {
+                    for mut item in std::mem::take(items) {
+                        blocks(&mut item, depth);
+                        out.extend(item);
+                    }
+                    continue;
+                }
+                Block::Quote(inner) if depth >= MAX_DEPTH => {
+                    let mut inner = std::mem::take(inner);
+                    blocks(&mut inner, depth);
+                    out.extend(inner);
+                    continue;
+                }
+                Block::List { items, .. } => items.iter_mut().for_each(|i| blocks(i, depth + 1)),
+                Block::Quote(inner) => blocks(inner, depth + 1),
+                Block::Pre(_)
+                | Block::Rule
+                | Block::MathBlock(_)
+                | Block::TableRef(_)
+                | Block::InfoboxRef => {}
+            }
+            out.push(b);
+        }
+        *list = out;
+    }
+    blocks(&mut a.body, 0);
+    for t in &mut a.tables {
+        t.cells.iter_mut().for_each(|c| run(&mut c.content));
+        run(&mut t.caption);
+    }
+    if let Some(ib) = &mut a.infobox {
+        for row in &mut ib.rows {
+            match row {
+                InfoboxRow::Header(c)
+                | InfoboxRow::Full(c)
+                | InfoboxRow::Image { caption: c, .. } => run(c),
+                InfoboxRow::Field { label, value } => {
+                    run(label);
+                    run(value);
+                }
+            }
+        }
+    }
+}
+
 /// order, letting it change where the link leads.
 pub fn for_each_link_mut(a: &mut Article, f: &mut impl FnMut(u32, &mut Place)) {
     fn inlines(list: &mut [Inline], f: &mut impl FnMut(u32, &mut Place)) {
@@ -1778,6 +1880,74 @@ mod tests {
 
     fn text(s: &str) -> Inline {
         Inline::Text(s.to_string())
+    }
+
+    #[test]
+    fn nesting_too_deep_for_the_format_is_fitted_to_it() {
+        // 137 superscripts inside one another (unclosed <sup>s), 70 styles
+        // that differ, and lists 70 deep.
+        let mut sup = vec![text("1")];
+        for _ in 0..137 {
+            sup = vec![Inline::Styled(Style::Superscript, sup)];
+        }
+        let mut mixed = vec![text("deep")];
+        for i in 0..70 {
+            let s = if i % 2 == 0 {
+                Style::Bold
+            } else {
+                Style::Italic
+            };
+            mixed = vec![
+                Inline::Styled(s, mixed),
+                Inline::Link {
+                    article: 1,
+                    place: Place::TOP,
+                    content: vec![text("x")],
+                },
+            ];
+            mixed = vec![Inline::Link {
+                article: 1,
+                place: Place::TOP,
+                content: mixed,
+            }];
+        }
+        let mut list = vec![Block::Para(vec![text("bottom")])];
+        for _ in 0..70 {
+            list = vec![Block::List {
+                kind: ListKind::Bullet,
+                items: vec![list],
+            }];
+        }
+        let mut a = Article {
+            title: "T".into(),
+            body: [vec![Block::Para(sup), Block::Para(mixed)], list].concat(),
+            tables: Vec::new(),
+            infobox: None,
+            sidebars: Vec::new(),
+            anchors: Vec::new(),
+        };
+        let round_trip = |a: &Article| {
+            let bytes = encode_article(a);
+            let (_, prefix) = stream_prefix(&bytes).unwrap();
+            decode_article(&bytes[prefix..])
+        };
+        assert!(round_trip(&a).is_err());
+        let before = plain_text(&match &a.body[1] {
+            Block::Para(r) => r.clone(),
+            _ => unreachable!(),
+        });
+        fit_nesting(&mut a);
+        let back = round_trip(&a).expect("fits");
+        assert_eq!(back.body, a.body);
+        // One superscript is left; no text is lost.
+        assert_eq!(
+            a.body[0],
+            Block::Para(vec![Inline::Styled(Style::Superscript, vec![text("1")])])
+        );
+        let Block::Para(r) = &a.body[1] else {
+            unreachable!()
+        };
+        assert_eq!(plain_text(r), before);
     }
 
     pub(crate) fn sample_article() -> Article {
