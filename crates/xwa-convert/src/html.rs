@@ -3351,6 +3351,17 @@ mod image_tests {
         Inline::Text(s.to_string())
     }
 
+    #[test]
+    fn a_collapsible_box_of_a_picture_keeps_its_title() {
+        // A German town's locator map: a box in the infobox whose title is
+        // the map's caption, kept with the map.
+        let x = run(
+            r#"<table class="infobox"><tr><td colspan="2"><span class="mw-empty-elt"><style>.mw-parser-output .hidden-begin{box-sizing:border-box;width:100%;padding:5px;border:none;font-size:95%}.mw-parser-output .hidden-title{font-weight:bold;line-height:1.6;text-align:left}.mw-parser-output .hidden-content{text-align:left}</style></span><div class="hidden-begin mw-collapsible mw-collapsed"><div class="hidden-title">Location of Großeibstadt within Rhön-Grabfeld district</div><div class="hidden-content mw-collapsible-content"><figure class="noresize"><span><img src="./_assets_/h/Photo.jpg" width="220" height="150"></span><figcaption></figcaption></figure></div></div></td></tr></table>"#,
+        );
+        let shown = xwa_format::text::article_text(&x.article, &|_| None);
+        assert!(shown.contains("Location of Großeibstadt"), "{shown}");
+    }
+
     /// Template:Clade's markup for one clade: each branch is a label and
     /// a leaf or inner clade, then the text under the branch.
     fn clade(branches: &[(&str, &str, &str)]) -> String {
