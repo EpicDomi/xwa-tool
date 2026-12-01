@@ -991,7 +991,10 @@ sector reads work without the "copy contiguously" step.
 
 ## 12. Open questions
 
-1. Footnotes/references: include as NOTE_REF with a per-article notes block?
+1. Footnotes: xwa-tool leaves citations out and keeps explanatory notes as
+   ordinary lists, each mark a superscript link to its note's section.
+   NOTE_REF with a per-article notes block would let a reader show a note
+   without leaving the page.
 2. Compact-profile deflate window: 32 KB (as today) or smaller.
 3. FAT32 cards: archives over 4 GB need exFAT; split archives are out of
    scope for v0.

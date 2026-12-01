@@ -143,6 +143,7 @@ pub fn extract(
         appendix: appendix_entries(root, referenced),
         referenced,
         title_coords: None,
+        notes: notes_in(root),
         images: Vec::new(),
         image_slots: HashMap::new(),
         text_px,
@@ -574,6 +575,81 @@ fn links_only_elsewhere(li: NodeRef<'_, Node>, say: usize) -> bool {
     external && besides <= say
 }
 
+/// The explanatory notes of a page, by the id of their entry, with their
+/// label as the marks in the text show it. They are the entries of lists of
+/// references in a group of their own ("lower-alpha" for "[a]", "note" for
+/// "[note 1]", a draft's "R1 –"), except those that are citations.
+fn notes_in(root: NodeRef<'_, Node>) -> HashMap<String, String> {
+    const STYLED: [&str; 5] = [
+        "lower-alpha",
+        "upper-alpha",
+        "lower-roman",
+        "upper-roman",
+        "lower-greek",
+    ];
+    let mut notes = HashMap::new();
+    for ol in root.descendants() {
+        let Some(group) = element(&ol)
+            .filter(|e| e.name() == "ol" && has_class(e, "mw-references"))
+            .and_then(|e| e.attr("data-mw-group"))
+            .filter(|g| !g.trim().is_empty())
+        else {
+            continue;
+        };
+        // A citation in a group of its own ("source") is no note: most of
+        // its text is a citation, or links to other websites ("Curaçao -
+        // List of Champions. RSSSF."). Nor is the rest of a group of mostly
+        // such entries.
+        let citation = |li: NodeRef<'_, Node>| {
+            let sourced: usize = li
+                .descendants()
+                .filter(|d| {
+                    element(d).is_some_and(|e| {
+                        e.name() == "cite"
+                            || has_class(e, "citation")
+                            || (e.name() == "a" && has_class(e, "external"))
+                    }) && !d.ancestors().any(|a| {
+                        element(&a).is_some_and(|e| {
+                            e.name() == "cite"
+                                || has_class(e, "citation")
+                                || (e.name() == "a" && has_class(e, "external"))
+                        })
+                    })
+                })
+                .map(|d| shown_chars(d))
+                .sum();
+            let text = li
+                .children()
+                .filter(|c| element(c).is_some_and(|e| has_class(e, "mw-reference-text")))
+                .map(|c| shown_chars(c))
+                .sum::<usize>();
+            sourced * 2 >= text
+        };
+        let entries: Vec<_> = child_elements(ol)
+            .filter(|(_, le)| le.name() == "li")
+            .collect();
+        let citations = entries.iter().filter(|(li, _)| citation(*li)).count();
+        if citations * 2 >= entries.len() {
+            continue;
+        }
+        for (li, le) in entries {
+            let (Some(id), Some(number)) = (le.id(), le.attr("data-mw-footnote-number")) else {
+                continue;
+            };
+            if citation(li) {
+                continue;
+            }
+            let label = if STYLED.contains(&group) {
+                format!("[{number}]")
+            } else {
+                format!("[{group} {number}]")
+            };
+            notes.insert(id.to_string(), label);
+        }
+    }
+    notes
+}
+
 /// Classes of lists of references.
 const REFERENCE_LISTS: [&str; 4] = ["references", "reflist", "refbegin", "mw-references-wrap"];
 
@@ -753,6 +829,9 @@ struct Cx<'a> {
     referenced: bool,
     /// Coordinates shown beside the title.
     title_coords: Option<Vec<Inline>>,
+    /// The explanatory notes kept, by the id of their entry: their label
+    /// as the text's marks show it ("[a]").
+    notes: HashMap<String, String>,
     images: Vec<ImageUse>,
     /// Image key to its index in `images`.
     image_slots: HashMap<u32, u32>,
@@ -785,6 +864,13 @@ impl Cx<'_> {
             return;
         }
         if self.title_coordinates(node, e) {
+            return;
+        }
+        if let Some(mark) = self.note_mark(node, e) {
+            flow.run.push(mark);
+            return;
+        }
+        if REFERENCE_LISTS.iter().any(|c| has_class(e, c)) && self.notes_list(node, flow) {
             return;
         }
         if is_chrome(e) {
@@ -1115,6 +1201,63 @@ impl Cx<'_> {
                 self.title_coords = Some(run);
             }
         }
+        true
+    }
+
+    /// A footnote mark of an explanatory note kept ("[a]"): a link to the
+    /// note, in superscript. Marks of citations go.
+    fn note_mark(&mut self, node: NodeRef<'_, Node>, e: &Element) -> Option<Inline> {
+        if !(has_class(e, "mw-ref") || has_class(e, "reference")) || self.notes.is_empty() {
+            return None;
+        }
+        let id = node.descendants().find_map(|d| {
+            let a = element(&d).filter(|a| a.name() == "a")?;
+            Some(a.attr("href")?.split_once("#")?.1.to_string())
+        })?;
+        let label = self.notes.get(&id)?.clone();
+        self.pending.push(anchor_hash(&id));
+        Some(Inline::Link {
+            article: self.self_id,
+            place: Place::Section(PENDING + self.pending.len() as u32 - 1),
+            content: vec![styled(Style::Superscript, vec![Inline::Text(label)])],
+        })
+    }
+
+    /// A list of explanatory notes ("Notes", or a group of its own such as
+    /// a draft's trades): kept as a list, each note after its label, where
+    /// its marks lead. Whether it was one.
+    fn notes_list(&mut self, node: NodeRef<'_, Node>, flow: &mut Flow) -> bool {
+        let mut items = Vec::new();
+        for li in node.descendants() {
+            let Some(id) = element(&li)
+                .filter(|e| e.name() == "li")
+                .and_then(|e| e.id())
+            else {
+                continue;
+            };
+            let Some(label) = self.notes.get(id).cloned() else {
+                continue;
+            };
+            self.marks.push((id.to_string(), self.headings));
+            let mut f = Flow::default();
+            f.run.push(Inline::Text(format!("{label} ")));
+            for c in li.children() {
+                if element(&c).is_some_and(|ce| has_class(ce, "mw-reference-text")) {
+                    self.flow_children(c, &mut f);
+                }
+            }
+            let blocks = f.finish();
+            if !blocks.is_empty() {
+                items.push(blocks);
+            }
+        }
+        if items.is_empty() {
+            return false;
+        }
+        flow.block(Block::List {
+            kind: ListKind::Bullet,
+            items,
+        });
         true
     }
 
@@ -1660,6 +1803,10 @@ impl Cx<'_> {
             _ => return,
         };
         if self.title_coordinates(node, e) {
+            return;
+        }
+        if let Some(mark) = self.note_mark(node, e) {
+            out.push(mark);
             return;
         }
         if is_chrome(e) {
@@ -3056,6 +3203,94 @@ mod more_tests {
                 Inline::Styled(Style::Subscript, vec![text("5")]),
             ])]
         );
+    }
+
+    #[test]
+    fn explanatory_notes_stay_with_their_marks() {
+        // Parsoid's marks: an explanatory note in a group of its own
+        // ("lower-alpha"), and a citation.
+        let mark = |id: &str, group: &str, text: &str| {
+            format!(
+                r#"<sup class="mw-ref reference" typeof="mw:Extension/ref"><a href="./T#cite_note-{id}" data-mw-group="{group}"><span class="mw-reflink-text"><span class="cite-bracket">[</span>{text}<span class="cite-bracket">]</span></span></a></sup>"#
+            )
+        };
+        let entry = |id: &str, number: &str, body: &str| {
+            format!(
+                r##"<li id="cite_note-{id}" data-mw-footnote-number="{number}"><span class="mw-cite-backlink"><a href="#cite_ref-{id}"><span class="mw-linkback-text">↑</span></a></span> <span class="mw-reference-text reference-text">{body}</span></li>"##
+            )
+        };
+        let cite = r#"<cite class="citation web cs1">Smith, J. (2001). <a rel="mw:ExtLink" class="external text" href="https://x.org/">"Doak Walker Award winners"</a>. <i>NFL.com</i>.</cite>"#;
+        let body = format!(
+            r#"<p>Gordon went 15th{a}{one}, from San Francisco{trade}.</p>
+            <div class="mw-heading mw-heading2"><h2 id="Notes">Notes</h2></div>
+            <div class="reflist"><div class="mw-references-wrap"><ol class="mw-references references" data-mw-group="lower-alpha">{note}</ol></div></div>
+            <div class="mw-heading mw-heading2"><h2 id="Trades">Trades</h2></div>
+            <p><b>Round 1</b></p>
+            <div class="mw-references-wrap"><ol class="mw-references references" data-mw-group="R1 –">{trade_entry}</ol></div>
+            <div class="mw-heading mw-heading2"><h2 id="References">References</h2></div>
+            <div class="mw-references-wrap"><ol class="mw-references references">{citation}</ol></div>
+            <div class="mw-references-wrap"><ol class="mw-references references" data-mw-group="source">{source}</ol></div>"#,
+            a = mark("a-1", "lower-alpha", "a"),
+            one = mark("1", "", "1"),
+            trade = mark("t-1", "R1 –", "R1 – 1"),
+            note = entry("a-1", "a", "Running backs went later from 2013."),
+            trade_entry = entry(
+                "t-1",
+                "1",
+                "<b>No. 15: San Francisco → San Diego.</b> For picks 17 and 117."
+            ),
+            citation = entry("1", "1", cite),
+            source = entry("s-1", "1", cite),
+        );
+        let x = run(&body);
+        let lines: Vec<String> = x
+            .article
+            .body
+            .iter()
+            .map(|b| match b {
+                Block::Heading { content, .. } => format!("# {}", plain_text(content)),
+                Block::Para(run) => plain_text(run),
+                Block::List { items, .. } => items
+                    .iter()
+                    .map(|i| match &i[0] {
+                        Block::Para(run) => format!("- {}", plain_text(run)),
+                        b => format!("{b:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                b => format!("{b:?}"),
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Gordon went 15th[a], from San Francisco[R1 – 1].",
+                "# Notes",
+                "- [a] Running backs went later from 2013.",
+                "# Trades",
+                "Round 1",
+                "- [R1 – 1] No. 15: San Francisco → San Diego. For picks 17 and 117.",
+            ],
+            "{lines:?}"
+        );
+        // Each mark leads to its note's section, in superscript.
+        let Block::Para(run) = &x.article.body[0] else {
+            panic!()
+        };
+        let places: Vec<_> = run
+            .iter()
+            .filter_map(|i| match i {
+                Inline::Link { place, content, .. } => {
+                    assert!(matches!(
+                        &content[..],
+                        [Inline::Styled(Style::Superscript, _)]
+                    ));
+                    Some(*place)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(places, [Place::Section(1), Place::Section(2)]);
     }
 
     #[test]
