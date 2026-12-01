@@ -2244,8 +2244,14 @@ fn entry_links(li: NodeRef<'_, Node>) -> (bool, bool) {
         match e.name() {
             "cite" => citation = true,
             "span" if has_class(e, "citation") => citation = true,
+            // An article, of this wiki or of another language's or
+            // project's (class `extiw`, though also `external`).
+            "a" if e.attr("rel").is_some_and(|r| r.contains("mw:WikiLink"))
+                || has_class(e, "extiw") =>
+            {
+                internal = true
+            }
             "a" if has_class(e, "external") && !introduced(d, li) => external = true,
-            "a" if e.attr("rel").is_some_and(|r| r.contains("mw:WikiLink")) => internal = true,
             _ => {}
         }
     }
@@ -3372,18 +3378,32 @@ mod more_tests {
     #[test]
     fn a_quotes_source_stays_in_a_page_without_references() {
         // Wikiquote: no references, no prose, and its last section quotes,
-        // each with its source under it.
+        // each with its source under it. The second's words link to
+        // articles of Wikipedia (Wikiquote's "Labyrinth").
         let body = r#"<div class="mw-heading mw-heading2"><h2 id="Quotes">Quotes</h2></div>
-            <ul><li>All the world's a stage.<ul><li><a rel="mw:ExtLink" class="external text" href="https://x.org/">As You Like It</a> (1623)</li></ul></li></ul>"#;
+            <ul><li>All the world's a stage.<ul><li><a rel="mw:ExtLink" class="external text" href="https://x.org/">As You Like It</a> (1623)</li></ul></li></ul>
+            <ul><li>I remember the whirr and whine of her black <a rel="mw:WikiLink/Interwiki" href="https://en.wikipedia.org/wiki/Sewing%20machine#Industrial_competition" title="w:Sewing machine" class="extiw external">Singer</a>,<br>the gold traceries on the cast iron rod<br>by the wheel that lifted and lowered the needle.<br>Threading, eyepieces, winding the turquoise string<br>through hooks, around miniscule wheels, up and down,<br>her <a rel="mw:WikiLink/Interwiki" href="https://en.wikipedia.org/wiki/Ariadne" title="wikipedia:Ariadne" typeof="mw:Transclusion" class="extiw external">Ariadne</a> hands clever in labyrinths,..
+            <ul><li><a rel="mw:WikiLink" href="Julia_Alvarez" title="Julia Alvarez">Julia Alvarez</a>, "New Clothes" <i>Homecoming</i> (1984) p. 39.</li></ul></li></ul>"#;
         let x = run(body);
-        let Some(Block::List { items, .. }) = x.article.body.get(1) else {
-            panic!("{:?}", x.article.body)
-        };
-        assert!(
-            matches!(&items[0][..], [Block::Para(_), Block::List { .. }]),
-            "{:?}",
-            items
-        );
+        // Both quotes, each with its source: the second's words link to an
+        // article of Wikipedia.
+        let quotes: Vec<_> = x
+            .article
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                Block::List { items, .. } => Some(items),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(quotes.len(), 2, "{:?}", x.article.body);
+        for items in quotes {
+            assert!(
+                matches!(&items[0][..], [Block::Para(_), Block::List { .. }]),
+                "{:?}",
+                items
+            );
+        }
     }
 
     #[test]
