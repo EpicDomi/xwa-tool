@@ -143,6 +143,7 @@ pub fn extract(
         appendix: appendix_entries(root, referenced),
         referenced,
         title_coords: None,
+        notes: notes_in(root),
         images: Vec::new(),
         image_slots: HashMap::new(),
         text_px,
@@ -373,8 +374,10 @@ fn is_chrome(e: &Element) -> bool {
         "mw-editsection-like",
         // The " / " between a coordinate's two forms, of which one is kept.
         "geo-multi-punct",
-        // "Media related to ... at Wikimedia Commons".
+        // "Media related to ... at Wikimedia Commons", and German
+        // Wikipedia's "Commons: X – Album mit Bildern".
         "sister-inline",
+        "sisterproject",
         "reference",
         "mw-ref",
         "reflist",
@@ -574,6 +577,81 @@ fn links_only_elsewhere(li: NodeRef<'_, Node>, say: usize) -> bool {
     external && besides <= say
 }
 
+/// The explanatory notes of a page, by the id of their entry, with their
+/// label as the marks in the text show it. They are the entries of lists of
+/// references in a group of their own ("lower-alpha" for "[a]", "note" for
+/// "[note 1]", a draft's "R1 –"), except those that are citations.
+fn notes_in(root: NodeRef<'_, Node>) -> HashMap<String, String> {
+    const STYLED: [&str; 5] = [
+        "lower-alpha",
+        "upper-alpha",
+        "lower-roman",
+        "upper-roman",
+        "lower-greek",
+    ];
+    let mut notes = HashMap::new();
+    for ol in root.descendants() {
+        let Some(group) = element(&ol)
+            .filter(|e| e.name() == "ol" && has_class(e, "mw-references"))
+            .and_then(|e| e.attr("data-mw-group"))
+            .filter(|g| !g.trim().is_empty())
+        else {
+            continue;
+        };
+        // A citation in a group of its own ("source") is no note: most of
+        // its text is a citation, or links to other websites ("Curaçao -
+        // List of Champions. RSSSF."). Nor is the rest of a group of mostly
+        // such entries.
+        let citation = |li: NodeRef<'_, Node>| {
+            let sourced: usize = li
+                .descendants()
+                .filter(|d| {
+                    element(d).is_some_and(|e| {
+                        e.name() == "cite"
+                            || has_class(e, "citation")
+                            || (e.name() == "a" && has_class(e, "external"))
+                    }) && !d.ancestors().any(|a| {
+                        element(&a).is_some_and(|e| {
+                            e.name() == "cite"
+                                || has_class(e, "citation")
+                                || (e.name() == "a" && has_class(e, "external"))
+                        })
+                    })
+                })
+                .map(|d| shown_chars(d))
+                .sum();
+            let text = li
+                .children()
+                .filter(|c| element(c).is_some_and(|e| has_class(e, "mw-reference-text")))
+                .map(|c| shown_chars(c))
+                .sum::<usize>();
+            sourced * 2 >= text
+        };
+        let entries: Vec<_> = child_elements(ol)
+            .filter(|(_, le)| le.name() == "li")
+            .collect();
+        let citations = entries.iter().filter(|(li, _)| citation(*li)).count();
+        if citations * 2 >= entries.len() {
+            continue;
+        }
+        for (li, le) in entries {
+            let (Some(id), Some(number)) = (le.id(), le.attr("data-mw-footnote-number")) else {
+                continue;
+            };
+            if citation(li) {
+                continue;
+            }
+            let label = if STYLED.contains(&group) {
+                format!("[{number}]")
+            } else {
+                format!("[{group} {number}]")
+            };
+            notes.insert(id.to_string(), label);
+        }
+    }
+    notes
+}
+
 /// Classes of lists of references.
 const REFERENCE_LISTS: [&str; 4] = ["references", "reflist", "refbegin", "mw-references-wrap"];
 
@@ -649,11 +727,20 @@ fn appendix_entries(root: NodeRef<'_, Node>, referenced: bool) -> HashMap<NodeId
         }
         refs_end = start;
     }
+    // In a page without references, an entry under another is text: a
+    // quote's source in Wikiquote ("A Grammar of the Persian Language
+    // (1771)"), not a link of "External links".
+    let nested = |n: &NodeRef<'_, Node>| {
+        !referenced
+            && n.ancestors()
+                .skip(1)
+                .any(|a| element(&a).is_some_and(|e| e.name() == "li"))
+    };
     nodes
         .iter()
         .enumerate()
         .skip(start)
-        .filter(|(_, n)| element(n).is_some_and(|e| e.name() == "li"))
+        .filter(|(_, n)| element(n).is_some_and(|e| e.name() == "li") && !nested(n))
         .map(|(i, n)| (n.id(), i >= refs_end))
         .collect()
 }
@@ -753,6 +840,9 @@ struct Cx<'a> {
     referenced: bool,
     /// Coordinates shown beside the title.
     title_coords: Option<Vec<Inline>>,
+    /// The explanatory notes kept, by the id of their entry: their label
+    /// as the text's marks show it ("[a]").
+    notes: HashMap<String, String>,
     images: Vec<ImageUse>,
     /// Image key to its index in `images`.
     image_slots: HashMap<u32, u32>,
@@ -785,6 +875,13 @@ impl Cx<'_> {
             return;
         }
         if self.title_coordinates(node, e) {
+            return;
+        }
+        if let Some(mark) = self.note_mark(node, e) {
+            flow.run.push(mark);
+            return;
+        }
+        if REFERENCE_LISTS.iter().any(|c| has_class(e, c)) && self.notes_list(node, flow) {
             return;
         }
         if is_chrome(e) {
@@ -911,6 +1008,16 @@ impl Cx<'_> {
                 } else {
                     for (c, ce) in child_elements(node) {
                         if has_class(ce, "hidden-title") {
+                            // A title of lists or paragraphs keeps their
+                            // shape ("- Mathematical functions."); a line
+                            // of text is bold, as the box shows it.
+                            if c.descendants().any(|d| {
+                                element(&d)
+                                    .is_some_and(|e| matches!(e.name(), "ul" | "ol" | "dl" | "p"))
+                            }) {
+                                self.flow_children(c, flow);
+                                continue;
+                            }
                             let mut run = Vec::new();
                             self.inline_children(c, &mut run);
                             normalize(&mut run);
@@ -1118,6 +1225,63 @@ impl Cx<'_> {
         true
     }
 
+    /// A footnote mark of an explanatory note kept ("[a]"): a link to the
+    /// note, in superscript. Marks of citations go.
+    fn note_mark(&mut self, node: NodeRef<'_, Node>, e: &Element) -> Option<Inline> {
+        if !(has_class(e, "mw-ref") || has_class(e, "reference")) || self.notes.is_empty() {
+            return None;
+        }
+        let id = node.descendants().find_map(|d| {
+            let a = element(&d).filter(|a| a.name() == "a")?;
+            Some(a.attr("href")?.split_once("#")?.1.to_string())
+        })?;
+        let label = self.notes.get(&id)?.clone();
+        self.pending.push(anchor_hash(&id));
+        Some(Inline::Link {
+            article: self.self_id,
+            place: Place::Section(PENDING + self.pending.len() as u32 - 1),
+            content: vec![styled(Style::Superscript, vec![Inline::Text(label)])],
+        })
+    }
+
+    /// A list of explanatory notes ("Notes", or a group of its own such as
+    /// a draft's trades): kept as a list, each note after its label, where
+    /// its marks lead. Whether it was one.
+    fn notes_list(&mut self, node: NodeRef<'_, Node>, flow: &mut Flow) -> bool {
+        let mut items = Vec::new();
+        for li in node.descendants() {
+            let Some(id) = element(&li)
+                .filter(|e| e.name() == "li")
+                .and_then(|e| e.id())
+            else {
+                continue;
+            };
+            let Some(label) = self.notes.get(id).cloned() else {
+                continue;
+            };
+            self.marks.push((id.to_string(), self.headings));
+            let mut f = Flow::default();
+            f.run.push(Inline::Text(format!("{label} ")));
+            for c in li.children() {
+                if element(&c).is_some_and(|ce| has_class(ce, "mw-reference-text")) {
+                    self.flow_children(c, &mut f);
+                }
+            }
+            let blocks = f.finish();
+            if !blocks.is_empty() {
+                items.push(blocks);
+            }
+        }
+        if items.is_empty() {
+            return false;
+        }
+        flow.block(Block::List {
+            kind: ListKind::Bullet,
+            items,
+        });
+        true
+    }
+
     fn count_dropped(&mut self, node: NodeRef<'_, Node>, e: &Element) {
         if has_class(e, "reference") || has_class(e, "mw-ref") {
             self.stats.citations_dropped += 1;
@@ -1132,30 +1296,36 @@ impl Cx<'_> {
         } else {
             ListKind::Bullet
         };
+        // An entry that starts with a link to another website goes nowhere
+        // offline, even when it names an article after it ("Archived ...
+        // at the Wayback Machine"): "External links" in any language. Only
+        // in the appendix, after the references (before them, only a whole
+        // list of such links goes): in the text such an entry is a place to
+        // go ("TUIfly flies from Amsterdam"), and in tables and infoboxes
+        // such links are values. In an article with references, a line
+        // about the website goes with it; elsewhere a description
+        // ("BrianQC – has an open C level API for ...") may be the page's
+        // content, and keeps it. There, too, an entry whose only links go to
+        // other websites ("Agency for Toxic Substances and Disease Registry:
+        // Chlorine"). And only from a list mostly of them: in a list of
+        // books, the one that links to its copy online stays.
+        let say = if self.referenced { 200 } else { 40 };
+        let entries: Vec<_> = child_elements(node)
+            .filter(|(_, ce)| ce.name() == "li" && !is_chrome(ce))
+            .collect();
+        let elsewhere: Vec<bool> = entries
+            .iter()
+            .map(|(li, _)| {
+                self.in_cell == 0
+                    && self.appendix.get(&li.id()) == Some(&true)
+                    && (is_external_entry(*li, say)
+                        || self.referenced && links_only_elsewhere(*li, 80))
+            })
+            .collect();
+        let mostly = elsewhere.iter().filter(|e| **e).count() * 2 >= entries.len();
         let mut items = Vec::new();
-        for (child, ce) in child_elements(node) {
-            if ce.name() != "li" || is_chrome(ce) {
-                continue;
-            }
-            // An entry that starts with a link to another website goes
-            // nowhere offline, even when it names an article after it
-            // ("Archived ... at the Wayback Machine"): "External links" in
-            // any language. Only in the appendix, after the references
-            // (before them, only a whole list of such links goes): in the
-            // text such an entry is a place to go ("TUIfly flies from
-            // Amsterdam"), and in tables and infoboxes such links are
-            // values. In an article
-            // with references, a line about the website goes with it;
-            // elsewhere a description ("BrianQC – has an open C
-            // level API for ...") may be the page's content, and keeps it.
-            // There, too, an entry whose only links go to other websites
-            // ("Agency for Toxic Substances and Disease Registry: Chlorine").
-            let say = if self.referenced { 200 } else { 40 };
-            if self.in_cell == 0
-                && self.appendix.get(&child.id()) == Some(&true)
-                && (is_external_entry(child, say)
-                    || self.referenced && links_only_elsewhere(child, 80))
-            {
+        for ((child, ce), elsewhere) in entries.into_iter().zip(elsewhere) {
+            if elsewhere && mostly {
                 flow.leave_out();
                 continue;
             }
@@ -1662,6 +1832,10 @@ impl Cx<'_> {
         if self.title_coordinates(node, e) {
             return;
         }
+        if let Some(mark) = self.note_mark(node, e) {
+            out.push(mark);
+            return;
+        }
         if is_chrome(e) {
             self.count_dropped(node, e);
             return;
@@ -2035,33 +2209,135 @@ fn count_images(node: NodeRef<'_, Node>) -> u64 {
         .count() as u64
 }
 
-/// A list whose every item is a citation, or an external link in the
-/// appendix: a bibliography or an "External links" section.
+/// A list whose every item is a citation, or a link to another website in
+/// the appendix: a bibliography or an "External links" section. Before the
+/// list of references, a list of such links goes only from a section of
+/// nothing else ("Weblinks"): next to other content, it is the article's
+/// own ("Distilleries" by "Wineries" and "Restaurants").
 fn is_link_or_citation_list(list: NodeRef<'_, Node>, appendix: &HashMap<NodeId, bool>) -> bool {
     let mut items = 0;
+    let mut alone: Option<bool> = None;
     for (li, le) in child_elements(list) {
         if le.name() != "li" {
             continue;
         }
         items += 1;
-        let mut citation = false;
-        let mut external = false;
-        let mut internal = false;
-        for d in li.descendants() {
-            let Some(e) = element(&d) else { continue };
-            match e.name() {
-                "cite" => citation = true,
-                "span" if has_class(e, "citation") => citation = true,
-                "a" if has_class(e, "external") && !introduced(d, li) => external = true,
-                "a" if e.attr("rel").is_some_and(|r| r.contains("mw:WikiLink")) => internal = true,
-                _ => {}
-            }
-        }
-        if !(citation || (external && !internal && appendix.contains_key(&li.id()))) {
+        let (citation, elsewhere) = entry_links(li);
+        let goes = citation
+            || elsewhere
+                && match appendix.get(&li.id()) {
+                    Some(true) => true,
+                    Some(false) => *alone.get_or_insert_with(|| in_section_of_links(list)),
+                    None => false,
+                };
+        if !goes {
             return false;
         }
     }
     items > 0
+}
+
+/// Whether a list entry is a citation, and whether its links all go to
+/// other websites. Its own: those of entries under it are theirs (a
+/// quote's source in Wikiquote).
+fn entry_links(li: NodeRef<'_, Node>) -> (bool, bool) {
+    let mut citation = false;
+    let mut external = false;
+    let mut internal = false;
+    let own = |d: &NodeRef<'_, Node>| {
+        !d.ancestors()
+            .take_while(|a| a.id() != li.id())
+            .any(|a| element(&a).is_some_and(|e| matches!(e.name(), "ul" | "ol" | "dl")))
+    };
+    for d in li.descendants().filter(own) {
+        let Some(e) = element(&d) else { continue };
+        match e.name() {
+            "cite" => citation = true,
+            "span" if has_class(e, "citation") => citation = true,
+            // An article, of this wiki or of another language's or
+            // project's (class `extiw`, though also `external`).
+            "a" if e.attr("rel").is_some_and(|r| r.contains("mw:WikiLink"))
+                || has_class(e, "extiw") =>
+            {
+                internal = true
+            }
+            "a" if has_class(e, "external") && !introduced(d, li) => external = true,
+            _ => {}
+        }
+    }
+    (citation, external && !internal)
+}
+
+/// Whether the section `list` is in (Parsoid's `section`; else its parent)
+/// holds only lists of links, their labels and page furniture.
+fn in_section_of_links(list: NodeRef<'_, Node>) -> bool {
+    let section = list
+        .ancestors()
+        .find(|a| element(a).is_some_and(|e| e.name() == "section"))
+        .or_else(|| list.parent());
+    section.is_some_and(only_links)
+}
+
+fn only_links(node: NodeRef<'_, Node>) -> bool {
+    node.children().all(|c| match c.value() {
+        Node::Text(t) => t.trim().is_empty(),
+        Node::Element(e) => {
+            if is_chrome(e)
+                || e.name() == "section"
+                || heading_level(e.name()).is_some()
+                || has_class(e, "mw-heading")
+                || (shown_chars(c) == 0 && count_images(c) == 0)
+            {
+                return true;
+            }
+            // A line about another site ("Commons: Palladium – Album mit
+            // Bildern"): its links all go elsewhere.
+            if matches!(e.name(), "p" | "div" | "span") && shown_chars(c) <= 200 {
+                let links: Vec<_> = c
+                    .descendants()
+                    .filter_map(|d| element(&d).filter(|a| a.name() == "a"))
+                    .collect();
+                let article = |a: &&Element| {
+                    a.attr("rel")
+                        .is_some_and(|r| r.split_whitespace().any(|t| t == "mw:WikiLink"))
+                };
+                if !links.is_empty()
+                    && !links.iter().any(article)
+                    && links.iter().any(|a| has_class(a, "external"))
+                {
+                    return true;
+                }
+            }
+            match e.name() {
+                "ul" | "ol" => {
+                    child_elements(c)
+                        .filter(|(_, le)| le.name() == "li")
+                        .all(|(li, _)| {
+                            let (citation, elsewhere) = entry_links(li);
+                            citation || elsewhere
+                        })
+                }
+                // A label: a short line of bold text.
+                "p" => {
+                    shown_chars(c) <= 120
+                        && c.descendants().all(|d| match d.value() {
+                            Node::Text(t) => {
+                                t.trim().is_empty()
+                                    || d.ancestors().take_while(|a| a.id() != c.id()).any(|a| {
+                                        element(&a)
+                                            .is_some_and(|e| matches!(e.name(), "b" | "strong"))
+                                    })
+                            }
+                            _ => true,
+                        })
+                }
+                "dl" => child_elements(c).all(|(_, de)| de.name() == "dt"),
+                "div" => only_links(c),
+                _ => false,
+            }
+        }
+        _ => true,
+    })
 }
 
 /// Cells grouped by the row their top-left corner is in.
@@ -3056,6 +3332,193 @@ mod more_tests {
                 Inline::Styled(Style::Subscript, vec![text("5")]),
             ])]
         );
+    }
+
+    #[test]
+    fn a_list_of_links_before_the_references_goes_only_from_a_section_of_them() {
+        let ext = |t: &str| {
+            format!(r#"<a rel="mw:ExtLink" class="external text" href="https://x.org/">{t}</a>"#)
+        };
+        let body = format!(
+            r#"<section data-mw-section-id="0"><p>Marananga is a locality in the Barossa Valley, known for its wineries and the old road that runs through it.<sup class="mw-ref reference"><a href='./T#cite_note-1'>[1]</a></sup></p></section>
+            <section data-mw-section-id="1"><div class="mw-heading mw-heading2"><h2 id="Tourism">Tourism</h2></div>
+            <p><b>Wineries</b></p><ul><li>Greenock Creek Wines</li><li>Two Hands Wines</li></ul>
+            <p><b>Distilleries</b></p><ul><li>{distillers}</li></ul></section>
+            <section data-mw-section-id="2"><div class="mw-heading mw-heading2"><h2 id="Weblinks">Weblinks</h2></div>
+            <span>
+            </span><div class="sisterproject"><b><a rel="mw:ExtLink" class="external text" href="https://commons.wikimedia.org/wiki/Marananga">Commons: Marananga</a></b> – Album mit Bildern</div>
+            <div class="sisterproject"><b><a rel="mw:WikiLink/Interwiki" class="extiw external" href="https://de.wiktionary.org/wiki/Marananga">Wiktionary: Marananga</a></b> – Bedeutungserklärungen</div>
+            <ul><li>{site}</li><li>{council}</li></ul></section>
+            <section data-mw-section-id="3"><div class="mw-heading mw-heading2"><h2 id="References">References</h2></div>
+            <div class="mw-references-wrap"><ol class="mw-references references"><li>A source</li></ol></div></section>"#,
+            distillers = ext("Seppeltsfield Road Distillers"),
+            site = ext("Marananga"),
+            council = ext("Barossa Council"),
+        );
+        let headings: Vec<String> = run(&body)
+            .article
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                Block::Heading { content, .. } => Some(plain_text(content)),
+                Block::List { items, .. } => Some(format!("{} items", items.len())),
+                _ => None,
+            })
+            .collect();
+        // The distilleries stay with the wineries; "Weblinks" goes, and
+        // "References" with nothing left under it.
+        assert_eq!(headings, ["Tourism", "2 items", "1 items"], "{headings:?}");
+    }
+
+    #[test]
+    fn a_list_of_books_keeps_the_one_that_links_to_its_copy_online() {
+        let body = r#"<p>The Watch Tower Society has published four official histories of Jehovah's Witnesses; the most recent one is online.<sup class="mw-ref reference"><a href='./T#cite_note-1'>[1]</a></sup></p>
+            <div class="mw-heading mw-heading2"><h2 id="References">References</h2></div>
+            <div class="mw-references-wrap"><ol class="mw-references references"><li>A source</li></ol></div>
+            <div class="mw-heading mw-heading2"><h2 id="Further_reading">Further reading</h2></div>
+            <ul><li><i>Qualified To Be Ministers</i> (1955)</li><li><i>Jehovah's Witnesses in the Divine Purpose</i> (1959)</li><li><i>Proclaimers of God's Kingdom</i> (1993)</li><li><i><a rel="mw:ExtLink" class="external text" href="https://x.org/">God's Kingdom Rules!</a></i> (2014)</li></ul>"#;
+        let x = run(body);
+        let items = x.article.body.iter().find_map(|b| match b {
+            Block::List { items, .. } => Some(items.len()),
+            _ => None,
+        });
+        assert_eq!(items, Some(4), "{:?}", x.article.body);
+    }
+
+    #[test]
+    fn a_quotes_source_stays_in_a_page_without_references() {
+        // Wikiquote: no references, no prose, and its last section quotes,
+        // each with its source under it. The second's words link to
+        // articles of Wikipedia (Wikiquote's "Labyrinth").
+        let body = r#"<div class="mw-heading mw-heading2"><h2 id="Quotes">Quotes</h2></div>
+            <ul><li>All the world's a stage.<ul><li><a rel="mw:ExtLink" class="external text" href="https://x.org/">As You Like It</a> (1623)</li></ul></li></ul>
+            <ul><li>I remember the whirr and whine of her black <a rel="mw:WikiLink/Interwiki" href="https://en.wikipedia.org/wiki/Sewing%20machine#Industrial_competition" title="w:Sewing machine" class="extiw external">Singer</a>,<br>the gold traceries on the cast iron rod<br>by the wheel that lifted and lowered the needle.<br>Threading, eyepieces, winding the turquoise string<br>through hooks, around miniscule wheels, up and down,<br>her <a rel="mw:WikiLink/Interwiki" href="https://en.wikipedia.org/wiki/Ariadne" title="wikipedia:Ariadne" typeof="mw:Transclusion" class="extiw external">Ariadne</a> hands clever in labyrinths,..
+            <ul><li><a rel="mw:WikiLink" href="Julia_Alvarez" title="Julia Alvarez">Julia Alvarez</a>, "New Clothes" <i>Homecoming</i> (1984) p. 39.</li></ul></li></ul>"#;
+        let x = run(body);
+        // Both quotes, each with its source: the second's words link to an
+        // article of Wikipedia.
+        let quotes: Vec<_> = x
+            .article
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                Block::List { items, .. } => Some(items),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(quotes.len(), 2, "{:?}", x.article.body);
+        for items in quotes {
+            assert!(
+                matches!(&items[0][..], [Block::Para(_), Block::List { .. }]),
+                "{:?}",
+                items
+            );
+        }
+    }
+
+    #[test]
+    fn a_collapsible_box_titled_with_a_list_keeps_the_list() {
+        // Beryl May Dent's list of her program's features: each a box whose
+        // title is a list entry, its details inside.
+        let x = run(
+            r#"<div class="hidden-begin mw-collapsible"><div class="hidden-title"><div><ul><li><span class="nobold"><i>Mathematical functions</i>.</span></li></ul></div></div><div class="hidden-content mw-collapsible-content"><ul><li>Exponential.</li></ul></div></div>"#,
+        );
+        assert!(
+            matches!(
+                &x.article.body[..],
+                [Block::List { .. }, Block::List { .. }]
+            ),
+            "{:?}",
+            x.article.body
+        );
+    }
+
+    #[test]
+    fn explanatory_notes_stay_with_their_marks() {
+        // Parsoid's marks: an explanatory note in a group of its own
+        // ("lower-alpha"), and a citation.
+        let mark = |id: &str, group: &str, text: &str| {
+            format!(
+                r#"<sup class="mw-ref reference" typeof="mw:Extension/ref"><a href="./T#cite_note-{id}" data-mw-group="{group}"><span class="mw-reflink-text"><span class="cite-bracket">[</span>{text}<span class="cite-bracket">]</span></span></a></sup>"#
+            )
+        };
+        let entry = |id: &str, number: &str, body: &str| {
+            format!(
+                r##"<li id="cite_note-{id}" data-mw-footnote-number="{number}"><span class="mw-cite-backlink"><a href="#cite_ref-{id}"><span class="mw-linkback-text">↑</span></a></span> <span class="mw-reference-text reference-text">{body}</span></li>"##
+            )
+        };
+        let cite = r#"<cite class="citation web cs1">Smith, J. (2001). <a rel="mw:ExtLink" class="external text" href="https://x.org/">"Doak Walker Award winners"</a>. <i>NFL.com</i>.</cite>"#;
+        let body = format!(
+            r#"<p>Gordon went 15th{a}{one}, from San Francisco{trade}.</p>
+            <div class="mw-heading mw-heading2"><h2 id="Notes">Notes</h2></div>
+            <div class="reflist"><div class="mw-references-wrap"><ol class="mw-references references" data-mw-group="lower-alpha">{note}</ol></div></div>
+            <div class="mw-heading mw-heading2"><h2 id="Trades">Trades</h2></div>
+            <p><b>Round 1</b></p>
+            <div class="mw-references-wrap"><ol class="mw-references references" data-mw-group="R1 –">{trade_entry}</ol></div>
+            <div class="mw-heading mw-heading2"><h2 id="References">References</h2></div>
+            <div class="mw-references-wrap"><ol class="mw-references references">{citation}</ol></div>
+            <div class="mw-references-wrap"><ol class="mw-references references" data-mw-group="source">{source}</ol></div>"#,
+            a = mark("a-1", "lower-alpha", "a"),
+            one = mark("1", "", "1"),
+            trade = mark("t-1", "R1 –", "R1 – 1"),
+            note = entry("a-1", "a", "Running backs went later from 2013."),
+            trade_entry = entry(
+                "t-1",
+                "1",
+                "<b>No. 15: San Francisco → San Diego.</b> For picks 17 and 117."
+            ),
+            citation = entry("1", "1", cite),
+            source = entry("s-1", "1", cite),
+        );
+        let x = run(&body);
+        let lines: Vec<String> = x
+            .article
+            .body
+            .iter()
+            .map(|b| match b {
+                Block::Heading { content, .. } => format!("# {}", plain_text(content)),
+                Block::Para(run) => plain_text(run),
+                Block::List { items, .. } => items
+                    .iter()
+                    .map(|i| match &i[0] {
+                        Block::Para(run) => format!("- {}", plain_text(run)),
+                        b => format!("{b:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                b => format!("{b:?}"),
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Gordon went 15th[a], from San Francisco[R1 – 1].",
+                "# Notes",
+                "- [a] Running backs went later from 2013.",
+                "# Trades",
+                "Round 1",
+                "- [R1 – 1] No. 15: San Francisco → San Diego. For picks 17 and 117.",
+            ],
+            "{lines:?}"
+        );
+        // Each mark leads to its note's section, in superscript.
+        let Block::Para(run) = &x.article.body[0] else {
+            panic!()
+        };
+        let places: Vec<_> = run
+            .iter()
+            .filter_map(|i| match i {
+                Inline::Link { place, content, .. } => {
+                    assert!(matches!(
+                        &content[..],
+                        [Inline::Styled(Style::Superscript, _)]
+                    ));
+                    Some(*place)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(places, [Place::Section(1), Place::Section(2)]);
     }
 
     #[test]
