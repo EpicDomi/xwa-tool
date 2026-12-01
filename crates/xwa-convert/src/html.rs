@@ -727,11 +727,20 @@ fn appendix_entries(root: NodeRef<'_, Node>, referenced: bool) -> HashMap<NodeId
         }
         refs_end = start;
     }
+    // In a page without references, an entry under another is text: a
+    // quote's source in Wikiquote ("A Grammar of the Persian Language
+    // (1771)"), not a link of "External links".
+    let nested = |n: &NodeRef<'_, Node>| {
+        !referenced
+            && n.ancestors()
+                .skip(1)
+                .any(|a| element(&a).is_some_and(|e| e.name() == "li"))
+    };
     nodes
         .iter()
         .enumerate()
         .skip(start)
-        .filter(|(_, n)| element(n).is_some_and(|e| e.name() == "li"))
+        .filter(|(_, n)| element(n).is_some_and(|e| e.name() == "li") && !nested(n))
         .map(|(i, n)| (n.id(), i >= refs_end))
         .collect()
 }
@@ -1277,30 +1286,36 @@ impl Cx<'_> {
         } else {
             ListKind::Bullet
         };
+        // An entry that starts with a link to another website goes nowhere
+        // offline, even when it names an article after it ("Archived ...
+        // at the Wayback Machine"): "External links" in any language. Only
+        // in the appendix, after the references (before them, only a whole
+        // list of such links goes): in the text such an entry is a place to
+        // go ("TUIfly flies from Amsterdam"), and in tables and infoboxes
+        // such links are values. In an article with references, a line
+        // about the website goes with it; elsewhere a description
+        // ("BrianQC – has an open C level API for ...") may be the page's
+        // content, and keeps it. There, too, an entry whose only links go to
+        // other websites ("Agency for Toxic Substances and Disease Registry:
+        // Chlorine"). And only from a list mostly of them: in a list of
+        // books, the one that links to its copy online stays.
+        let say = if self.referenced { 200 } else { 40 };
+        let entries: Vec<_> = child_elements(node)
+            .filter(|(_, ce)| ce.name() == "li" && !is_chrome(ce))
+            .collect();
+        let elsewhere: Vec<bool> = entries
+            .iter()
+            .map(|(li, _)| {
+                self.in_cell == 0
+                    && self.appendix.get(&li.id()) == Some(&true)
+                    && (is_external_entry(*li, say)
+                        || self.referenced && links_only_elsewhere(*li, 80))
+            })
+            .collect();
+        let mostly = elsewhere.iter().filter(|e| **e).count() * 2 >= entries.len();
         let mut items = Vec::new();
-        for (child, ce) in child_elements(node) {
-            if ce.name() != "li" || is_chrome(ce) {
-                continue;
-            }
-            // An entry that starts with a link to another website goes
-            // nowhere offline, even when it names an article after it
-            // ("Archived ... at the Wayback Machine"): "External links" in
-            // any language. Only in the appendix, after the references
-            // (before them, only a whole list of such links goes): in the
-            // text such an entry is a place to go ("TUIfly flies from
-            // Amsterdam"), and in tables and infoboxes such links are
-            // values. In an article
-            // with references, a line about the website goes with it;
-            // elsewhere a description ("BrianQC – has an open C
-            // level API for ...") may be the page's content, and keeps it.
-            // There, too, an entry whose only links go to other websites
-            // ("Agency for Toxic Substances and Disease Registry: Chlorine").
-            let say = if self.referenced { 200 } else { 40 };
-            if self.in_cell == 0
-                && self.appendix.get(&child.id()) == Some(&true)
-                && (is_external_entry(child, say)
-                    || self.referenced && links_only_elsewhere(child, 80))
-            {
+        for ((child, ce), elsewhere) in entries.into_iter().zip(elsewhere) {
+            if elsewhere && mostly {
                 flow.leave_out();
                 continue;
             }
@@ -2213,12 +2228,18 @@ fn is_link_or_citation_list(list: NodeRef<'_, Node>, appendix: &HashMap<NodeId, 
 }
 
 /// Whether a list entry is a citation, and whether its links all go to
-/// other websites.
+/// other websites. Its own: those of entries under it are theirs (a
+/// quote's source in Wikiquote).
 fn entry_links(li: NodeRef<'_, Node>) -> (bool, bool) {
     let mut citation = false;
     let mut external = false;
     let mut internal = false;
-    for d in li.descendants() {
+    let own = |d: &NodeRef<'_, Node>| {
+        !d.ancestors()
+            .take_while(|a| a.id() != li.id())
+            .any(|a| element(&a).is_some_and(|e| matches!(e.name(), "ul" | "ol" | "dl")))
+    };
+    for d in li.descendants().filter(own) {
         let Some(e) = element(&d) else { continue };
         match e.name() {
             "cite" => citation = true,
@@ -3331,6 +3352,38 @@ mod more_tests {
         // The distilleries stay with the wineries; "Weblinks" goes, and
         // "References" with nothing left under it.
         assert_eq!(headings, ["Tourism", "2 items", "1 items"], "{headings:?}");
+    }
+
+    #[test]
+    fn a_list_of_books_keeps_the_one_that_links_to_its_copy_online() {
+        let body = r#"<p>The Watch Tower Society has published four official histories of Jehovah's Witnesses; the most recent one is online.<sup class="mw-ref reference"><a href='./T#cite_note-1'>[1]</a></sup></p>
+            <div class="mw-heading mw-heading2"><h2 id="References">References</h2></div>
+            <div class="mw-references-wrap"><ol class="mw-references references"><li>A source</li></ol></div>
+            <div class="mw-heading mw-heading2"><h2 id="Further_reading">Further reading</h2></div>
+            <ul><li><i>Qualified To Be Ministers</i> (1955)</li><li><i>Jehovah's Witnesses in the Divine Purpose</i> (1959)</li><li><i>Proclaimers of God's Kingdom</i> (1993)</li><li><i><a rel="mw:ExtLink" class="external text" href="https://x.org/">God's Kingdom Rules!</a></i> (2014)</li></ul>"#;
+        let x = run(body);
+        let items = x.article.body.iter().find_map(|b| match b {
+            Block::List { items, .. } => Some(items.len()),
+            _ => None,
+        });
+        assert_eq!(items, Some(4), "{:?}", x.article.body);
+    }
+
+    #[test]
+    fn a_quotes_source_stays_in_a_page_without_references() {
+        // Wikiquote: no references, no prose, and its last section quotes,
+        // each with its source under it.
+        let body = r#"<div class="mw-heading mw-heading2"><h2 id="Quotes">Quotes</h2></div>
+            <ul><li>All the world's a stage.<ul><li><a rel="mw:ExtLink" class="external text" href="https://x.org/">As You Like It</a> (1623)</li></ul></li></ul>"#;
+        let x = run(body);
+        let Some(Block::List { items, .. }) = x.article.body.get(1) else {
+            panic!("{:?}", x.article.body)
+        };
+        assert!(
+            matches!(&items[0][..], [Block::Para(_), Block::List { .. }]),
+            "{:?}",
+            items
+        );
     }
 
     #[test]
