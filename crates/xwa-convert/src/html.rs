@@ -374,8 +374,10 @@ fn is_chrome(e: &Element) -> bool {
         "mw-editsection-like",
         // The " / " between a coordinate's two forms, of which one is kept.
         "geo-multi-punct",
-        // "Media related to ... at Wikimedia Commons".
+        // "Media related to ... at Wikimedia Commons", and German
+        // Wikipedia's "Commons: X – Album mit Bildern".
         "sister-inline",
+        "sisterproject",
         "reference",
         "mw-ref",
         "reflist",
@@ -2182,33 +2184,123 @@ fn count_images(node: NodeRef<'_, Node>) -> u64 {
         .count() as u64
 }
 
-/// A list whose every item is a citation, or an external link in the
-/// appendix: a bibliography or an "External links" section.
+/// A list whose every item is a citation, or a link to another website in
+/// the appendix: a bibliography or an "External links" section. Before the
+/// list of references, a list of such links goes only from a section of
+/// nothing else ("Weblinks"): next to other content, it is the article's
+/// own ("Distilleries" by "Wineries" and "Restaurants").
 fn is_link_or_citation_list(list: NodeRef<'_, Node>, appendix: &HashMap<NodeId, bool>) -> bool {
     let mut items = 0;
+    let mut alone: Option<bool> = None;
     for (li, le) in child_elements(list) {
         if le.name() != "li" {
             continue;
         }
         items += 1;
-        let mut citation = false;
-        let mut external = false;
-        let mut internal = false;
-        for d in li.descendants() {
-            let Some(e) = element(&d) else { continue };
-            match e.name() {
-                "cite" => citation = true,
-                "span" if has_class(e, "citation") => citation = true,
-                "a" if has_class(e, "external") && !introduced(d, li) => external = true,
-                "a" if e.attr("rel").is_some_and(|r| r.contains("mw:WikiLink")) => internal = true,
-                _ => {}
-            }
-        }
-        if !(citation || (external && !internal && appendix.contains_key(&li.id()))) {
+        let (citation, elsewhere) = entry_links(li);
+        let goes = citation
+            || elsewhere
+                && match appendix.get(&li.id()) {
+                    Some(true) => true,
+                    Some(false) => *alone.get_or_insert_with(|| in_section_of_links(list)),
+                    None => false,
+                };
+        if !goes {
             return false;
         }
     }
     items > 0
+}
+
+/// Whether a list entry is a citation, and whether its links all go to
+/// other websites.
+fn entry_links(li: NodeRef<'_, Node>) -> (bool, bool) {
+    let mut citation = false;
+    let mut external = false;
+    let mut internal = false;
+    for d in li.descendants() {
+        let Some(e) = element(&d) else { continue };
+        match e.name() {
+            "cite" => citation = true,
+            "span" if has_class(e, "citation") => citation = true,
+            "a" if has_class(e, "external") && !introduced(d, li) => external = true,
+            "a" if e.attr("rel").is_some_and(|r| r.contains("mw:WikiLink")) => internal = true,
+            _ => {}
+        }
+    }
+    (citation, external && !internal)
+}
+
+/// Whether the section `list` is in (Parsoid's `section`; else its parent)
+/// holds only lists of links, their labels and page furniture.
+fn in_section_of_links(list: NodeRef<'_, Node>) -> bool {
+    let section = list
+        .ancestors()
+        .find(|a| element(a).is_some_and(|e| e.name() == "section"))
+        .or_else(|| list.parent());
+    section.is_some_and(only_links)
+}
+
+fn only_links(node: NodeRef<'_, Node>) -> bool {
+    node.children().all(|c| match c.value() {
+        Node::Text(t) => t.trim().is_empty(),
+        Node::Element(e) => {
+            if is_chrome(e)
+                || e.name() == "section"
+                || heading_level(e.name()).is_some()
+                || has_class(e, "mw-heading")
+                || (shown_chars(c) == 0 && count_images(c) == 0)
+            {
+                return true;
+            }
+            // A line about another site ("Commons: Palladium – Album mit
+            // Bildern"): its links all go elsewhere.
+            if matches!(e.name(), "p" | "div" | "span") && shown_chars(c) <= 200 {
+                let links: Vec<_> = c
+                    .descendants()
+                    .filter_map(|d| element(&d).filter(|a| a.name() == "a"))
+                    .collect();
+                let article = |a: &&Element| {
+                    a.attr("rel")
+                        .is_some_and(|r| r.split_whitespace().any(|t| t == "mw:WikiLink"))
+                };
+                if !links.is_empty()
+                    && !links.iter().any(article)
+                    && links.iter().any(|a| has_class(a, "external"))
+                {
+                    return true;
+                }
+            }
+            match e.name() {
+                "ul" | "ol" => {
+                    child_elements(c)
+                        .filter(|(_, le)| le.name() == "li")
+                        .all(|(li, _)| {
+                            let (citation, elsewhere) = entry_links(li);
+                            citation || elsewhere
+                        })
+                }
+                // A label: a short line of bold text.
+                "p" => {
+                    shown_chars(c) <= 120
+                        && c.descendants().all(|d| match d.value() {
+                            Node::Text(t) => {
+                                t.trim().is_empty()
+                                    || d.ancestors().take_while(|a| a.id() != c.id()).any(|a| {
+                                        element(&a)
+                                            .is_some_and(|e| matches!(e.name(), "b" | "strong"))
+                                    })
+                            }
+                            _ => true,
+                        })
+                }
+                "dl" => child_elements(c).all(|(_, de)| de.name() == "dt"),
+                "div" => only_links(c),
+                _ => false,
+            }
+        }
+        _ => true,
+    })
 }
 
 /// Cells grouped by the row their top-left corner is in.
@@ -3203,6 +3295,42 @@ mod more_tests {
                 Inline::Styled(Style::Subscript, vec![text("5")]),
             ])]
         );
+    }
+
+    #[test]
+    fn a_list_of_links_before_the_references_goes_only_from_a_section_of_them() {
+        let ext = |t: &str| {
+            format!(r#"<a rel="mw:ExtLink" class="external text" href="https://x.org/">{t}</a>"#)
+        };
+        let body = format!(
+            r#"<section data-mw-section-id="0"><p>Marananga is a locality in the Barossa Valley, known for its wineries and the old road that runs through it.<sup class="mw-ref reference"><a href='./T#cite_note-1'>[1]</a></sup></p></section>
+            <section data-mw-section-id="1"><div class="mw-heading mw-heading2"><h2 id="Tourism">Tourism</h2></div>
+            <p><b>Wineries</b></p><ul><li>Greenock Creek Wines</li><li>Two Hands Wines</li></ul>
+            <p><b>Distilleries</b></p><ul><li>{distillers}</li></ul></section>
+            <section data-mw-section-id="2"><div class="mw-heading mw-heading2"><h2 id="Weblinks">Weblinks</h2></div>
+            <span>
+            </span><div class="sisterproject"><b><a rel="mw:ExtLink" class="external text" href="https://commons.wikimedia.org/wiki/Marananga">Commons: Marananga</a></b> – Album mit Bildern</div>
+            <div class="sisterproject"><b><a rel="mw:WikiLink/Interwiki" class="extiw external" href="https://de.wiktionary.org/wiki/Marananga">Wiktionary: Marananga</a></b> – Bedeutungserklärungen</div>
+            <ul><li>{site}</li><li>{council}</li></ul></section>
+            <section data-mw-section-id="3"><div class="mw-heading mw-heading2"><h2 id="References">References</h2></div>
+            <div class="mw-references-wrap"><ol class="mw-references references"><li>A source</li></ol></div></section>"#,
+            distillers = ext("Seppeltsfield Road Distillers"),
+            site = ext("Marananga"),
+            council = ext("Barossa Council"),
+        );
+        let headings: Vec<String> = run(&body)
+            .article
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                Block::Heading { content, .. } => Some(plain_text(content)),
+                Block::List { items, .. } => Some(format!("{} items", items.len())),
+                _ => None,
+            })
+            .collect();
+        // The distilleries stay with the wineries; "Weblinks" goes, and
+        // "References" with nothing left under it.
+        assert_eq!(headings, ["Tourism", "2 items", "1 items"], "{headings:?}");
     }
 
     #[test]
