@@ -5747,6 +5747,7 @@ dependencies = [
 name = "xwa-flash"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "espflash",
  "serde_json",
  "serialport",
