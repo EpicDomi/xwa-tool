@@ -62,6 +62,8 @@ pub enum Screen {
     Italic,
     /// Installing firmware on the e-reader over USB.
     Firmware,
+    /// Two firmwares on the X4, the second started with a face button held.
+    DualBoot,
     /// An archive opened for reading: its search, and ways in.
     Read,
     /// An article, a page at a time, as the e-reader shows it.
@@ -83,6 +85,12 @@ pub enum Popup {
     StopConversion,
     /// Installing firmware, once confirmed.
     InstallFirmware,
+    /// The reader has dual boot: which slot the firmware goes into.
+    ChooseSlot,
+    /// Turning dual boot on, once confirmed.
+    InstallDual,
+    /// Taking dual boot off: which firmware stays.
+    RemoveDual,
     /// An archive of the same name is already where this one would go.
     ReplaceArchive,
     /// Where the archive goes may lack the room for it: about how much it
@@ -111,6 +119,8 @@ pub enum Choice {
     Sort,
     /// Which firmware to install.
     Firmware,
+    /// Which firmware goes into a slot for dual boot (0 or 1).
+    Slot(usize),
 }
 
 /// A long task on a worker thread: converting, downloading or copying.
@@ -237,6 +247,68 @@ pub enum FirmwareChoice {
     Release(usize),
     /// A file, when other firmware is allowed.
     File(PathBuf),
+}
+
+/// What goes into a slot when dual boot is turned on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SlotChoice {
+    /// The firmware in it now.
+    #[default]
+    Keep,
+    /// The latest release of the project at this place in
+    /// [`xwa_flash::release::PROJECTS`].
+    Project(usize),
+    /// A firmware file.
+    File(PathBuf),
+}
+
+/// The Dual boot screen's state.
+#[derive(Debug, Default)]
+pub struct DualBoot {
+    /// What is on the reader, once looked at: its port, and what it holds.
+    pub reader: Option<Result<(String, xwa_flash::device::Reader), String>>,
+    /// Looking at the reader now.
+    pub reading: bool,
+    pub choice: [SlotChoice; 2],
+    /// The slot a file is being chosen for.
+    pub file_for: usize,
+    /// Each project's releases, once asked for.
+    pub releases: Vec<Option<Result<Vec<Release>, String>>>,
+}
+
+impl DualBoot {
+    /// What the reader holds, if it was looked at.
+    pub fn looked(&self) -> Option<&xwa_flash::device::Reader> {
+        match &self.reader {
+            Some(Ok((_, r))) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// The release of project `i` to install on the X4, if there is one.
+    pub fn release(&self, i: usize) -> Option<&Release> {
+        let releases = self.releases.get(i)?.as_ref()?.as_ref().ok()?;
+        let project = xwa_flash::release::PROJECTS.get(i)?;
+        let with_x4: Vec<_> = releases
+            .iter()
+            .filter(|r| project.firmware(r, xwa_flash::Model::X4).is_some())
+            .cloned()
+            .collect();
+        let latest = xwa_flash::release::latest(&with_x4)?.tag.clone();
+        releases.iter().find(|r| r.tag == latest)
+    }
+}
+
+/// How a firmware job on a worker thread ended well.
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    /// What it did, in words.
+    Said(String),
+    /// The reader has dual boot: the firmware must go into a slot chosen;
+    /// what each holds.
+    ChooseSlot([String; 2]),
+    /// What is on the reader, looked at on this port.
+    Looked(String, Box<xwa_flash::device::Reader>),
 }
 
 /// An article laid out in pages, and the page shown.
@@ -581,7 +653,22 @@ pub enum Message {
     FirmwareFileChosen(Option<PathBuf>),
     AskInstallFirmware,
     InstallFirmware,
-    Installing(Event<String>),
+    /// Install into this slot of a reader with dual boot.
+    InstallInto(usize),
+    Installing(Event<Outcome>),
+    // Dual boot.
+    /// Look at what is on the reader.
+    LookAtReader,
+    ProjectReleases(usize, Result<Vec<Release>, String>),
+    ChooseForSlot(usize, SlotChoice),
+    ChooseSlotFile(usize),
+    /// A file for the slot whose file was asked for.
+    SlotFileChosen(Option<PathBuf>),
+    AskInstallDual,
+    InstallDual,
+    AskRemoveDual,
+    /// Take dual boot off, keeping the firmware in this slot.
+    RemoveDual(usize),
     CancelInstall,
     ChooseDownloadDir,
     DownloadDirChosen(Option<PathBuf>),
@@ -777,6 +864,9 @@ pub struct App {
     /// Readers connected by USB.
     pub readers: Vec<xwa_flash::device::Port>,
     pub install: Job,
+    pub dual: DualBoot,
+    /// What each slot holds, when the reader asked which to install into.
+    pub slot_labels: [String; 2],
     pub drive: Option<Drive>,
     pub copy: Job,
 
@@ -1013,6 +1103,8 @@ impl App {
             firmware_choice: FirmwareChoice::Latest,
             readers: Vec::new(),
             install: Job::Idle,
+            dual: DualBoot::default(),
+            slot_labels: Default::default(),
             drive: None,
             copy: Job::Idle,
             languages: Vec::new(),
@@ -1742,6 +1834,12 @@ impl App {
             Message::LookForReaders => {
                 if !self.install.running() {
                     self.readers = xwa_flash::device::ports();
+                    // What was looked at is of another reader now.
+                    if let (Some(Ok((port, _))), [one]) = (&self.dual.reader, &*self.readers)
+                        && one.name != *port
+                    {
+                        self.dual.reader = None;
+                    }
                 }
             }
             Message::ChooseRelease(i) => {
@@ -1778,16 +1876,90 @@ impl App {
             }
             Message::InstallFirmware => {
                 self.popup = None;
-                return self.start_install();
+                return self.start_install(None);
+            }
+            Message::InstallInto(slot) => {
+                self.popup = None;
+                return self.start_install(Some(slot));
             }
             Message::Installing(Event::Progress(p)) => self.install.progress(p),
             Message::Installing(Event::Done(result)) => {
-                self.install = Job::Finished(match result {
-                    Err(e) if e == "cancelled" => Err("Stopped; nothing was written.".into()),
-                    other => other,
-                });
+                let looking = std::mem::take(&mut self.dual.reading);
+                self.install = match result {
+                    Ok(Outcome::Said(s)) => Job::Finished(Ok(s)),
+                    Ok(Outcome::ChooseSlot(labels)) => {
+                        self.slot_labels = labels;
+                        self.popup = Some(Popup::ChooseSlot);
+                        self.popup_focus = 0;
+                        Job::Idle
+                    }
+                    Ok(Outcome::Looked(port, reader)) => {
+                        self.dual.reader = Some(Ok((port, *reader)));
+                        Job::Idle
+                    }
+                    Err(e) if e == "cancelled" => {
+                        Job::Finished(Err("Stopped; nothing was written.".into()))
+                    }
+                    Err(e) if looking => {
+                        self.dual.reader = Some(Err(e));
+                        Job::Idle
+                    }
+                    Err(e) => Job::Finished(Err(e)),
+                };
                 self.readers = xwa_flash::device::ports();
                 self.focus = self.first_focusable();
+            }
+            Message::LookAtReader => {
+                if self.readers.len() == 1 && !self.install.running() {
+                    return self.look_at_reader();
+                }
+            }
+            Message::ProjectReleases(i, result) => {
+                if let Some(r) = self.dual.releases.get_mut(i) {
+                    *r = Some(result);
+                }
+            }
+            Message::ChooseForSlot(slot, choice) => {
+                self.popup = None;
+                self.dual.choice[slot] = choice;
+            }
+            Message::ChooseSlotFile(slot) => {
+                self.popup = None;
+                self.dual.file_for = slot;
+                return self.dialog(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .add_filter("Firmware", &["bin"])
+                            .pick_file()
+                            .await
+                            .map(|f| f.path().to_path_buf())
+                    },
+                    Message::SlotFileChosen,
+                );
+            }
+            Message::SlotFileChosen(Some(path)) => {
+                self.dual.choice[self.dual.file_for.min(1)] = SlotChoice::File(path);
+            }
+            Message::SlotFileChosen(None) => {}
+            Message::AskInstallDual => {
+                if self.can_install_dual() {
+                    self.popup = Some(Popup::InstallDual);
+                    self.popup_focus = 0;
+                }
+            }
+            Message::InstallDual => {
+                self.popup = None;
+                return self.start_dual_install();
+            }
+            Message::AskRemoveDual => {
+                if self.can_remove_dual() {
+                    self.popup = Some(Popup::RemoveDual);
+                    self.popup_focus = 0;
+                }
+            }
+            Message::RemoveDual(keep) => {
+                self.popup = None;
+                return self.start_dual_remove(keep);
             }
             Message::CancelInstall => self.install.cancel(),
             Message::ChooseDownloadDir => {
@@ -2276,6 +2448,10 @@ impl App {
                 }
                 Task::none()
             }
+            Screen::DualBoot => {
+                self.readers = xwa_flash::device::ports();
+                self.load_project_releases()
+            }
             Screen::Settings => {
                 if !self.font_download.running() {
                     self.fonts_kept = FontsKept::count();
@@ -2401,8 +2577,9 @@ impl App {
         }
     }
 
-    fn start_install(&mut self) -> Task<Message> {
-        use xwa_flash::device::{self, Source, Stage};
+    fn start_install(&mut self, slot: Option<usize>) -> Task<Message> {
+        use xwa_flash::device::{self, Source};
+        use xwa_flash::release::PROJECTS;
         if !self.can_install() {
             return Task::none();
         }
@@ -2417,23 +2594,75 @@ impl App {
                 }
             },
             _ => match self.chosen_release() {
-                Some(r) => Source::Release(r.clone()),
+                Some(r) => Source::Release(&PROJECTS[0], r.clone()),
                 None => return Task::none(),
             },
         };
         let tag = self.chosen_release().map(|r| r.tag.clone());
+        self.firmware_job(false, move |progress| {
+            let done = match device::install(&port, &source, slot, progress) {
+                Err(xwa_flash::Error::ChooseSlot(labels)) => {
+                    return Ok(Outcome::ChooseSlot(labels));
+                }
+                other => other?,
+            };
+            let what = match (&tag, &done.firmware) {
+                (Some(t), _) => format!("Firmware {t}"),
+                (None, Some(app)) => app.label(),
+                (None, None) => "the firmware".into(),
+            };
+            let mut said = format!("{what} is installed on the {}.", done.model.name());
+            if done.dual {
+                said = format!(
+                    "{what} is installed in the {} slot of the {}.",
+                    if done.slot == 0 { "first" } else { "second" },
+                    done.model.name()
+                );
+                if done.slot == 1 {
+                    said += " Hold a face button while the reader starts to start it.";
+                }
+            }
+            if done.restarts {
+                said += " It is restarting.";
+            } else {
+                said += " Unplug the USB cable, plug it in again, and hold the power \
+                          button until the reader starts.";
+            }
+            Ok(Outcome::Said(said))
+        })
+    }
+
+    /// Runs `work` on a worker thread with the reader, showing its stages
+    /// (`dual` names the slots as the first and second firmware).
+    fn firmware_job(
+        &mut self,
+        dual: bool,
+        work: impl FnOnce(
+            &mut dyn FnMut(xwa_flash::device::Stage) -> bool,
+        ) -> Result<Outcome, xwa_flash::Error>
+        + Send
+        + 'static,
+    ) -> Task<Message> {
+        use xwa_flash::device::{Part, Stage};
         let (job, cancel) = Job::start();
         self.install = job;
         self.focus = 0;
         let (tx, rx) = iced::futures::channel::mpsc::unbounded();
         std::thread::spawn(move || {
             let mut throttle = Throttle::default();
-            let result = device::install(&port, &source, &mut |stage| {
+            let part = |p: Part| match (p, dual) {
+                (Part::Bootloader, _) => "the bootloader",
+                (Part::Firmware(_), false) => "the firmware",
+                (Part::Firmware(0), true) => "the first firmware",
+                (Part::Firmware(_), true) => "the second firmware",
+            };
+            let result = work(&mut |stage| {
                 let (label, fraction, step) = match stage {
                     Stage::Connecting => ("Connecting to the reader".to_string(), 0.0, 0),
-                    Stage::Downloading(done, total) => (
+                    Stage::Downloading(p, done, total) => (
                         format!(
-                            "Downloading: {} of {}",
+                            "Downloading {}: {} of {}",
+                            part(p),
                             xwa_fetch::size_text(done),
                             xwa_fetch::size_text(total)
                         ),
@@ -2444,11 +2673,11 @@ impl App {
                         },
                         1,
                     ),
-                    Stage::Writing(f) => ("Writing the firmware".to_string(), f, 2),
-                    Stage::Verifying => ("Checking what was written".to_string(), 1.0, 3),
+                    Stage::Writing(p, f) => (format!("Writing {}", part(p)), f, 2),
+                    Stage::Verifying(p) => (format!("Checking {}", part(p)), 1.0, 3),
                     Stage::Restarting => ("Restarting the reader".to_string(), 1.0, 4),
                 };
-                let steady = matches!(stage, Stage::Writing(_) | Stage::Downloading(..));
+                let steady = matches!(stage, Stage::Writing(..) | Stage::Downloading(..));
                 if !steady || throttle.due(step) {
                     let _ = tx.unbounded_send(Event::Progress(Progress {
                         label,
@@ -2460,26 +2689,142 @@ impl App {
                 }
                 !(stage.can_stop() && cancel.load(Ordering::Relaxed))
             });
-            let result = result
-                .map(|done| {
-                    let what = match (&tag, &done.firmware) {
-                        (Some(t), _) => format!("Firmware {t}"),
-                        (None, Some(app)) => app.label(),
-                        (None, None) => "the firmware".into(),
-                    };
-                    let mut said = format!("{what} is installed on the {}.", done.model.name());
-                    if done.restarts {
-                        said += " It is restarting.";
-                    } else {
-                        said += " Unplug the USB cable, plug it in again, and hold the power \
-                                  button until the reader starts.";
-                    }
-                    said
-                })
-                .map_err(|e| e.to_string());
-            let _ = tx.unbounded_send(Event::Done(result));
+            let _ = tx.unbounded_send(Event::Done(result.map_err(|e| e.to_string())));
         });
         Task::run(rx, Message::Installing)
+    }
+
+    /// Asks each firmware project for its releases, unless they are here.
+    fn load_project_releases(&mut self) -> Task<Message> {
+        use xwa_flash::release::PROJECTS;
+        self.dual.releases.resize(PROJECTS.len(), None);
+        let tasks: Vec<_> = PROJECTS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| matches!(self.dual.releases[*i], None | Some(Err(_))))
+            .map(|(i, project)| {
+                Task::perform(
+                    background(move || project.releases().map_err(|e| e.to_string())),
+                    move |r| Message::ProjectReleases(i, r),
+                )
+            })
+            .collect();
+        Task::batch(tasks)
+    }
+
+    /// Connects to the reader to see what is on it; it restarts.
+    fn look_at_reader(&mut self) -> Task<Message> {
+        let port = self.readers[0].clone();
+        self.dual.reading = true;
+        self.dual.reader = None;
+        self.firmware_job(true, move |progress| {
+            if !progress(xwa_flash::device::Stage::Connecting) {
+                return Err(xwa_flash::Error::Cancelled);
+            }
+            let reader = xwa_flash::device::inspect(&port)?;
+            Ok(Outcome::Looked(port.name.clone(), Box::new(reader)))
+        })
+    }
+
+    /// What will go into a slot, in a few words.
+    pub(crate) fn slot_name(&self, slot: usize) -> String {
+        match &self.dual.choice[slot] {
+            SlotChoice::Keep => match self.dual.looked() {
+                Some(r) => format!("{} (kept)", r.slots[slot].label()),
+                None => "What is there now".into(),
+            },
+            SlotChoice::Project(i) => {
+                let name = xwa_flash::release::PROJECTS[*i].name;
+                match self.dual.release(*i) {
+                    Some(r) => format!("{name} {}", r.tag),
+                    None => name.to_string(),
+                }
+            }
+            SlotChoice::File(path) => crate::screens::file_name(path),
+        }
+    }
+
+    /// Whether dual boot can be turned on: one reader, and firmware (or
+    /// what is there) for each slot.
+    pub(crate) fn can_install_dual(&self) -> bool {
+        let ready = |slot: usize| match &self.dual.choice[slot] {
+            SlotChoice::Keep => self.dual.looked().is_none_or(|r| r.slots[slot].firmware),
+            SlotChoice::Project(i) => self.dual.release(*i).is_some(),
+            SlotChoice::File(_) => true,
+        };
+        let model_ok = self
+            .dual
+            .looked()
+            .is_none_or(xwa_flash::device::Reader::can_dual_boot);
+        ready(0) && ready(1) && model_ok && self.readers.len() == 1 && !self.install.running()
+    }
+
+    /// Whether dual boot can be taken off: the reader looked at has it.
+    pub(crate) fn can_remove_dual(&self) -> bool {
+        self.dual.looked().is_some_and(|r| r.bootloader.is_dual())
+            && self.readers.len() == 1
+            && !self.install.running()
+    }
+
+    fn start_dual_install(&mut self) -> Task<Message> {
+        use xwa_flash::device::{self, Source};
+        use xwa_flash::release::PROJECTS;
+        if !self.can_install_dual() {
+            return Task::none();
+        }
+        let port = self.readers[0].clone();
+        let mut sources: [Option<Source>; 2] = [None, None];
+        for slot in 0..2 {
+            sources[slot] = match &self.dual.choice[slot] {
+                SlotChoice::Keep => None,
+                SlotChoice::Project(i) => match self.dual.release(*i) {
+                    Some(r) => Some(Source::Release(&PROJECTS[*i], r.clone())),
+                    None => return Task::none(),
+                },
+                SlotChoice::File(path) => match std::fs::read(path) {
+                    Ok(data) => Some(Source::File(data)),
+                    Err(e) => {
+                        self.install =
+                            Job::Finished(Err(format!("{}: {e}", crate::screens::file_name(path))));
+                        return Task::none();
+                    }
+                },
+            };
+        }
+        self.dual.reader = None;
+        self.firmware_job(true, move |progress| {
+            let done = device::install_dual(&port, &sources, progress)?;
+            // The confirmation said where the reader's own bootloader is kept.
+            let said = format!(
+                "Dual boot is on: {} starts normally, {} with a face button held. Update \
+                 them here, not over Wi-Fi: a firmware updating itself writes over the other.",
+                done.slots[0].label(),
+                done.slots[1].label()
+            );
+            Ok(Outcome::Said(said))
+        })
+    }
+
+    fn start_dual_remove(&mut self, keep: usize) -> Task<Message> {
+        use xwa_flash::device::{self, Restored};
+        if !self.can_remove_dual() {
+            return Task::none();
+        }
+        let port = self.readers[0].clone();
+        self.dual.reader = None;
+        self.firmware_job(true, move |progress| {
+            let done = device::remove_dual(&port, keep, None, progress)?;
+            let mut said = format!("Dual boot is off. The reader starts {}", done.kept.label());
+            said += match done.bootloader {
+                Restored::Own(_) => ", with its own bootloader back on.",
+                Restored::File => ".",
+                Restored::Plain => {
+                    ", with a standard bootloader (its own was not kept on \
+                                    this computer)."
+                }
+            };
+            Ok(Outcome::Said(said))
+        })
     }
 
     fn refresh_drives(&mut self) {
@@ -2785,7 +3130,7 @@ impl App {
             subs.push(window::frames().map(Message::Frame));
         }
         // A reader plugged in or out shows on the Firmware screen by itself.
-        if self.screen == Screen::Firmware && !self.install.running() {
+        if matches!(self.screen, Screen::Firmware | Screen::DualBoot) && !self.install.running() {
             subs.push(iced::time::every(Duration::from_secs(2)).map(|_| Message::LookForReaders));
         }
         Subscription::batch(subs)
