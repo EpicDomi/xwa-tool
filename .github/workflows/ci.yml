@@ -28,3 +28,22 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  # The bootloaders xwa-flash installs are built from source in
+  # crates/xwa-flash/bootloader; this builds them again and fails when the
+  # committed ones differ, so what is installed is what the source says.
+  bootloaders:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.5.6
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the bootloaders
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh" >/dev/null
+          crates/xwa-flash/bootloader/build.sh
+      - name: They match the committed ones
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git diff --exit-code --stat -- crates/xwa-flash/bootloader

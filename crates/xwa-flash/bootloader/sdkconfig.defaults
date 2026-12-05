@@ -1,0 +1,12 @@
+# Settings shared by the dual bootloader and the plain one: the Xteink X4's
+# ESP32-C3 with 16 MB of flash, read as its factory bootloader reads it
+# (DIO, 80 MHz).
+CONFIG_IDF_TARGET="esp32c3"
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../partitions.csv"
+# The same source always builds the same bytes, so CI can check the
+# committed images against it.
+CONFIG_APP_REPRODUCIBLE_BUILD=y
