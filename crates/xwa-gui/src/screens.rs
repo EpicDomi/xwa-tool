@@ -981,35 +981,64 @@ impl App {
             [one] => reader.subtitle(format!("Connected on {}", one.name)),
             more => reader.subtitle(format!("{} connected: connect only one", more.len())),
         };
-        let firmware = Row::new(Kind::Item, "Firmware").tip(
-            "Which firmware to install: the latest release unless you choose another. With \
-             \"Allow other firmware\" on in Settings, a firmware file can be chosen too.",
+        let file_chosen = matches!(self.firmware_choice, FirmwareChoice::File(_));
+        let release = Row::new(Kind::Item, "Release").tip(
+            "Which release of the reader's firmware to install: the latest unless you \
+             choose another.",
         );
-        let can_choose =
-            matches!(&self.releases, Some(Ok(r)) if !r.is_empty()) || self.prefs.any_firmware;
-        let firmware = match (&self.firmware_choice, &self.releases, self.chosen_release()) {
-            (FirmwareChoice::File(path), _, _) => firmware.subtitle(file_name(path)),
-            (_, _, Some(r)) => firmware.subtitle(format!(
+        let release = match (&self.releases, self.chosen_release()) {
+            (Some(Ok(r)), _) if file_chosen && !r.is_empty() => {
+                release.subtitle("Choose one to install instead of the file")
+            }
+            (_, Some(r)) => release.subtitle(format!(
                 "{} · released {}{}",
                 r.tag,
                 r.date(),
                 if r.prerelease { " · pre-release" } else { "" }
             )),
-            (_, None, _) => firmware.subtitle("Looking for releases…"),
-            (_, Some(Ok(_)), None) => firmware.subtitle("No releases yet"),
-            (_, Some(Err(e)), None) => firmware
+            (None, _) => release.subtitle("Looking for releases…"),
+            (Some(Ok(_)), None) => release.subtitle("No releases yet"),
+            (Some(Err(e)), None) => release
                 .subtitle("Could not get the releases; choose to try again")
                 .tip(e.clone()),
         };
-        let firmware = match (&self.releases, can_choose) {
-            (_, true) => firmware.opens().on_press(Message::Choose(Choice::Firmware)),
-            (Some(Err(_)), false) => firmware.on_press(Message::LoadReleases),
-            _ => firmware,
+        let release = match &self.releases {
+            Some(Ok(r)) if !r.is_empty() => {
+                release.opens().on_press(Message::Choose(Choice::Firmware))
+            }
+            Some(Err(_)) => release.on_press(Message::LoadReleases),
+            _ => release,
+        };
+        let file = Row::new(Kind::Item, "A file on this computer");
+        let file = match (&self.firmware_choice, self.prefs.any_firmware) {
+            (_, false) => file
+                .subtitle("Turn on Allow other firmware in Settings")
+                .tip(
+                    "Installing a firmware file, such as one you built or another \
+                     project's, needs \"Allow other firmware\" on in Settings.",
+                ),
+            (FirmwareChoice::File(path), true) => file
+                .subtitle(file_name(path))
+                .tip(format!("{}. Choose this to pick another.", path.display()))
+                .on_press(Message::ChooseFirmwareFile),
+            (_, true) => file
+                .subtitle("Any firmware for this reader")
+                .tip(
+                    "A firmware file, such as one you built or another project's. Firmware \
+                     that cannot read XWA archives will not open them.",
+                )
+                .on_press(Message::ChooseFirmwareFile),
         };
         page.rows = vec![
             reader,
-            firmware,
+            release,
+            file,
             Row::new(Kind::Action, "Install")
+                .tip(
+                    "The firmware is written into the reader's spare firmware slot and \
+                     checked there; only then is the reader set to start it. The firmware it \
+                     had stays in the other slot.",
+                )
                 .on_press_maybe(self.can_install().then_some(Message::AskInstallFirmware)),
         ];
         page.bottom = 150.0;
@@ -1210,7 +1239,7 @@ impl App {
                     .value(on_off(self.prefs.any_firmware))
                     .tip(
                         "Off, only the firmware's own releases can be installed. On, any \
-                         firmware file for the reader's chip can be too, such as one you \
+                         firmware file for this reader can be too, such as one you \
                          built or another project's. Firmware that cannot read XWA archives \
                          will not open them.",
                     )
@@ -1475,8 +1504,9 @@ impl App {
                 Job::Finished(Ok(s)) => note(s),
                 Job::Finished(Err(e)) => note(&format!("It did not work: {e}")),
                 _ => note(
-                    "The firmware goes into the reader's spare slot and is checked before the \
-                     reader is set to start from it. Books, settings and the SD card are kept.",
+                    "The firmware is checked before the reader is set to start it, so if \
+                     anything goes wrong it still starts the firmware it has. Books, settings \
+                     and the SD card are kept.",
                 ),
             },
             Screen::Settings => note(&format!(
@@ -1842,14 +1872,12 @@ impl App {
             Popup::InstallFirmware => (
                 "Install the firmware?",
                 Some(format!(
-                    "{} goes into the reader's spare firmware slot, and the reader starts \
-                     from it. Its books, settings and SD card are kept, and the firmware it \
-                     has now stays in the other slot. Keep the cable plugged in until it is \
-                     done.",
+                    "{} is installed, and the reader then starts it. Its books, settings \
+                     and SD card are kept. Keep the cable plugged in until it is done.",
                     self.firmware_name()
                 )),
             ),
-            Popup::Choose(Choice::Firmware) => ("Firmware", None),
+            Popup::Choose(Choice::Firmware) => ("Release", None),
             Popup::Choose(Choice::Device) => ("Device", None),
             Popup::Choose(Choice::Case) => ("Case", None),
             Popup::Choose(Choice::Size) => ("Display size", None),
@@ -1921,7 +1949,7 @@ impl App {
                     _ => &[],
                 };
                 let chosen = self.chosen_release().map(|r| r.tag.clone());
-                let mut rows: Vec<_> = releases
+                releases
                     .iter()
                     .enumerate()
                     .take(8)
@@ -1935,18 +1963,7 @@ impl App {
                         )
                         .subtitle(format!("Released {}{pre}", r.date()))
                     })
-                    .collect();
-                if self.prefs.any_firmware {
-                    rows.push(
-                        pick(
-                            "A file on this computer".into(),
-                            matches!(self.firmware_choice, FirmwareChoice::File(_)),
-                            Message::ChooseFirmwareFile,
-                        )
-                        .subtitle("Any firmware for the reader's chip"),
-                    );
-                }
-                rows
+                    .collect()
             }
             Popup::Choose(Choice::Graphics) => Graphics::choices()
                 .into_iter()
