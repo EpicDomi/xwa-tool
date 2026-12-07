@@ -49,7 +49,8 @@ enum DualBootAction {
         /// The firmware that starts normally (slot 1).
         #[arg(long)]
         first: String,
-        /// The firmware that starts with a face button held (slot 2).
+        /// The firmware that starts with a button held (slot 2): a face
+        /// button on the X4, the right button on the X4 Pro.
         #[arg(long)]
         second: String,
         /// The reader's serial port, when more than one is connected.
@@ -189,15 +190,16 @@ enum Command {
         #[arg(long)]
         any_firmware: bool,
         /// With dual boot, the slot to install into: 1 (starts normally) or
-        /// 2 (starts with a face button held).
+        /// 2 (starts with a button held).
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
         slot: Option<u8>,
         /// The reader's serial port, when more than one is connected.
         #[arg(long)]
         port: Option<String>,
     },
-    /// Two firmwares on an Xteink X4: the first starts when it is switched
-    /// on, the second when a face button is held as it starts.
+    /// Two firmwares on an Xteink X4 or X4 Pro: the first starts when it is
+    /// switched on, the second when a button is held as it starts (a face
+    /// button on the X4, the right button on the X4 Pro).
     DualBoot {
         #[command(subcommand)]
         action: DualBootAction,
@@ -849,6 +851,11 @@ fn show_stage(progress: &mut Progress, stage: xwa_flash::device::Stage) {
     }
 }
 
+/// What to do once firmware is written on a reader that cannot be restarted
+/// over USB (the X4 Pro).
+const UNPLUG: &str =
+    "Unplug the USB cable, plug it in again, and hold the power button until the reader starts.";
+
 fn flash(args: &FlashArgs) -> CliResult {
     use xwa_flash::device::{self, Source};
     use xwa_flash::{Error as FlashError, Model, image};
@@ -920,7 +927,7 @@ fn flash(args: &FlashArgs) -> CliResult {
     .map_err(|e| -> Box<dyn Error> {
         match e {
             FlashError::ChooseSlot(_) => "the reader has dual boot (two firmwares): choose the \
-                 slot with --slot 1 (starts normally) or --slot 2 (starts with a face button \
+                 slot with --slot 1 (starts normally) or --slot 2 (starts with a button \
                  held)"
                 .into(),
             e => e.into(),
@@ -940,12 +947,13 @@ fn flash(args: &FlashArgs) -> CliResult {
         label(&installed.previous)
     );
     if installed.dual && installed.slot == 1 {
-        println!("Hold a face button while the reader starts to start it.");
+        println!(
+            "Hold {} while the reader starts to start it.",
+            xwa_flash::dualboot::button(installed.model)
+        );
     }
     if !installed.restarts {
-        println!(
-            "Unplug the USB cable, plug it in again, and hold the power button until the reader starts."
-        );
+        println!("{UNPLUG}");
     }
     Ok(())
 }
@@ -991,7 +999,7 @@ fn dual_boot(action: DualBootAction) -> CliResult {
             let reader = device::inspect(&port)?;
             println!("{} on {}", reader.model.name(), port.name);
             if !reader.can_dual_boot() {
-                println!("Dual boot: works only on the X4");
+                println!("Dual boot: works only on the X4 and X4 Pro");
             } else {
                 println!("Dual boot: {}", reader.bootloader.describe());
             }
@@ -999,7 +1007,10 @@ fn dual_boot(action: DualBootAction) -> CliResult {
             for (i, slot) in reader.slots.iter().enumerate() {
                 let note = match (dual, i) {
                     (true, 0) => " (starts normally)",
-                    (true, _) => " (starts with a face button held)",
+                    (true, _) => match reader.model {
+                        xwa_flash::Model::X4Pro => " (starts with the right button held)",
+                        _ => " (starts with a face button held)",
+                    },
                     (false, _) if i == reader.booting => " (starts)",
                     (false, _) => "",
                 };
@@ -1025,7 +1036,8 @@ fn dual_boot(action: DualBootAction) -> CliResult {
             println!("Dual boot is on.");
             println!("Slot 1 (starts normally): {}", done.slots[0].label());
             println!(
-                "Slot 2 (hold a face button while it starts): {}",
+                "Slot 2 (hold {} while it starts): {}",
+                dualboot::button(done.model),
                 done.slots[1].label()
             );
             if let Some(path) = done.kept {
@@ -1035,6 +1047,9 @@ fn dual_boot(action: DualBootAction) -> CliResult {
                 "Firmware that updates itself over Wi-Fi writes over the other slot's \
                  firmware; update each with `xwa-tool flash --slot` instead."
             );
+            if !done.restarts {
+                println!("{UNPLUG}");
+            }
         }
         DualBootAction::Remove {
             keep,
@@ -1042,12 +1057,8 @@ fn dual_boot(action: DualBootAction) -> CliResult {
             port,
         } => {
             let file = match &bootloader {
-                Some(path) => {
-                    let data = std::fs::read(path)?;
-                    dualboot::check_bootloader(&data, xwa_flash::Model::X4)
-                        .map_err(|e| format!("{}: {e}", path.display()))?;
-                    Some(data)
-                }
+                // Checked against the reader once it is connected.
+                Some(path) => Some(std::fs::read(path)?),
                 None => None,
             };
             let port = choose_port(port.as_deref())?;
@@ -1066,6 +1077,9 @@ fn dual_boot(action: DualBootAction) -> CliResult {
                 Restored::Plain => {
                     println!("ESP-IDF's bootloader is on (its own was not kept on this computer).")
                 }
+            }
+            if !done.restarts {
+                println!("{UNPLUG}");
             }
         }
     }

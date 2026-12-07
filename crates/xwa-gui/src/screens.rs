@@ -1013,15 +1013,16 @@ impl App {
             Row::new(Kind::Action, "Install")
                 .on_press_maybe(self.can_install().then_some(Message::AskInstallFirmware)),
         ];
-        if self.prefs.model == Model::X4 {
+        if matches!(self.prefs.model, Model::X4 | Model::X4Pro) {
+            let button = self.dual_button();
             page.rows.push(
                 Row::new(Kind::Item, "Dual boot")
-                    .subtitle("Two firmwares, one started with a face button")
-                    .tip(
-                        "Puts two firmwares on the X4, this one and another such as \
+                    .subtitle(format!("Two firmwares, one started with {button}"))
+                    .tip(format!(
+                        "Puts two firmwares on the reader, this one and another such as \
                          CrossPoint: the first starts when the reader is switched on, the \
-                         second when a face button is held as it starts.",
-                    )
+                         second when {button} is held as it starts."
+                    ))
                     .opens()
                     .on_press(Message::Open(Screen::DualBoot)),
             );
@@ -1073,12 +1074,12 @@ impl App {
         };
         let reader =
             reader.on_press_maybe((self.readers.len() == 1).then_some(Message::LookAtReader));
-        let slot = |i: usize, title: &str, when: &str| {
+        let slot = |i: usize, title: &str, when: &str, starts: &str| {
             Row::new(Kind::Item, title)
                 .subtitle(format!("{} · {when}", self.slot_name(i)))
                 .tip(format!(
-                    "The firmware that {when}: the one there now, the latest release \
-                     of a firmware project, or a file."
+                    "The firmware that starts {starts}: the one there now, the latest \
+                     release of a firmware project, or a file."
                 ))
                 .opens()
                 .on_press(Message::Choose(Choice::Slot(i)))
@@ -1086,8 +1087,13 @@ impl App {
         let on = self.dual.looked().is_some_and(|r| r.bootloader.is_dual());
         page.rows = vec![
             reader,
-            slot(0, "First firmware", "starts normally"),
-            slot(1, "Second firmware", "starts with a face button held"),
+            slot(0, "First firmware", "starts normally", "normally"),
+            slot(
+                1,
+                "Second firmware",
+                &format!("hold {}", self.dual_button()),
+                &format!("with {} held", self.dual_button()),
+            ),
             Row::new(
                 Kind::Action,
                 if on { "Install" } else { "Turn dual boot on" },
@@ -1575,10 +1581,11 @@ impl App {
             Screen::DualBoot => match &self.install {
                 Job::Finished(Ok(s)) => note(s),
                 Job::Finished(Err(e)) => note(&format!("It did not work: {e}")),
-                _ => note(
-                    "Hold a face button while the reader starts to start the second firmware. \
-                     Books, settings and the SD card are kept.",
-                ),
+                _ => note(&format!(
+                    "Hold {} while the reader starts to start the second firmware. Books, \
+                     settings and the SD card are kept.",
+                    self.dual_button()
+                )),
             },
             Screen::Settings => note(&format!(
                 "On the keyboard: the arrows move, Enter chooses, Esc goes back, Page Up and Page Down turn pages. {MODIFIER} with + and − changes the size, {MODIFIER} 0 fits it to the screen."
@@ -1964,11 +1971,12 @@ impl App {
             Popup::InstallDual => (
                 "Turn dual boot on?",
                 Some(format!(
-                    "{} starts when the reader is switched on, and {} when a face button is \
-                     held as it starts. {}Books, settings and the SD card are kept. Keep the \
-                     cable plugged in until it is done.",
+                    "{} starts when the reader is switched on, and {} when {} is held as it \
+                     starts. {}Books, settings and the SD card are kept. Keep the cable plugged \
+                     in until it is done.",
                     self.slot_name(0),
                     self.slot_name(1),
+                    self.dual_button(),
                     if self.dual.looked().is_some_and(|r| r.bootloader.is_dual()) {
                         ""
                     } else {
@@ -2111,10 +2119,13 @@ impl App {
                     } else {
                         ""
                     };
-                    rows.push(match (self.dual.release(i), self.dual.releases.get(i)) {
+                    rows.push(match (self.dual_release(i), self.dual.releases.get(i)) {
                         (Some(r), _) => row.subtitle(format!("{}{reads}", r.tag)),
                         (None, Some(Some(Ok(_)))) => {
-                            let mut row = row.subtitle("No release for the X4");
+                            let mut row = row.subtitle(format!(
+                                "No release for the {}",
+                                self.dual_model().name()
+                            ));
                             row.on_press = None;
                             row
                         }
@@ -2136,7 +2147,12 @@ impl App {
                         matches!(chosen, SlotChoice::File(_)),
                         Message::ChooseSlotFile(slot),
                     )
-                    .subtitle("Any firmware for the X4, such as TRMNL's or the stock one"),
+                    .subtitle(match self.dual_model() {
+                        xwa_flash::Model::X4 => {
+                            "Any firmware for the X4, such as TRMNL's or the stock one".into()
+                        }
+                        model => format!("Any firmware for the {}", model.name()),
+                    }),
                 );
                 rows
             }
@@ -2312,7 +2328,7 @@ fn popup_actions(app: &App, p: Popup) -> Vec<Row<Message>> {
                 .subtitle(format!("Now {} · starts normally", app.slot_labels[0]))
                 .on_press(Message::InstallInto(0)),
             Row::new(Kind::Item, "The second slot")
-                .subtitle(format!("Now {} · face button held", app.slot_labels[1]))
+                .subtitle(format!("Now {} · button held", app.slot_labels[1]))
                 .on_press(Message::InstallInto(1)),
             Row::new(Kind::Item, "Cancel").on_press(Message::ClosePopup),
         ],

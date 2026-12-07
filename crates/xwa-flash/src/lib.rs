@@ -94,7 +94,7 @@ pub enum Error {
     /// what is in each slot.
     #[error(
         "the reader has dual boot (two firmwares): choose which slot the firmware goes into, \
-         1 (starts normally) or 2 (starts with a face button held)"
+         1 (starts normally) or 2 (starts with a button held)"
     )]
     ChooseSlot([String; 2]),
     #[error(

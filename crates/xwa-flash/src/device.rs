@@ -132,25 +132,31 @@ pub struct Installed {
     /// be restarted over USB, so it is unplugged and switched on again.
     pub restarts: bool,
     /// Whether the reader has dual boot, so that it starts the first slot
-    /// unless a face button is held.
+    /// unless a button is held ([`dualboot::button`]).
     pub dual: bool,
 }
 
 /// What turning dual boot on did.
 #[derive(Debug, Clone)]
 pub struct DualInstalled {
+    pub model: Model,
     /// What is in each slot now.
     pub slots: [Slot; 2],
     /// Where the reader's own bootloader was kept, when it was replaced.
     pub kept: Option<PathBuf>,
+    /// Whether the reader restarts by itself (see [`Installed::restarts`]).
+    pub restarts: bool,
 }
 
 /// What taking dual boot off did.
 #[derive(Debug, Clone)]
 pub struct DualRemoved {
+    pub model: Model,
     /// The firmware kept, which the reader now starts.
     pub kept: Slot,
     pub bootloader: Restored,
+    /// Whether the reader restarts by itself (see [`Installed::restarts`]).
+    pub restarts: bool,
 }
 
 /// Which bootloader went back on.
@@ -401,7 +407,7 @@ impl Session {
         let reader = &self.reader;
         if !reader.can_dual_boot() {
             return Err(Error::Reader(format!(
-                "dual boot works only on the Xteink X4, and this is an {}",
+                "dual boot works only on the Xteink X4 and X4 Pro, and this is an {}",
                 reader.model.name()
             )));
         }
@@ -461,8 +467,15 @@ impl Session {
             [firmware[0].is_some(), firmware[1].is_some()],
             replace,
         );
-        self.write(&plan, &firmware, Some(dualboot::BOOTLOADER), progress)?;
-        Ok(DualInstalled { slots, kept })
+        let model = self.reader.model;
+        let dual = dualboot::bootloader(model).expect("dual boot works on it");
+        self.write(&plan, &firmware, Some(dual), progress)?;
+        Ok(DualInstalled {
+            model,
+            slots,
+            kept,
+            restarts: model != Model::X4Pro,
+        })
     }
 
     /// Takes dual boot off, keeping the firmware in slot `keep`: the OTA
@@ -499,13 +512,23 @@ impl Session {
                 (data.to_vec(), Restored::File)
             }
             (None, Some((path, data))) => (data, Restored::Own(path)),
-            (None, None) => (dualboot::PLAIN.to_vec(), Restored::Plain),
+            (None, None) => match dualboot::plain(model) {
+                Some(plain) => (plain.to_vec(), Restored::Plain),
+                None => {
+                    return Err(Error::Reader(format!(
+                        "there is no bootloader to put back on the {}",
+                        model.name()
+                    )));
+                }
+            },
         };
         let plan = dualboot::plan_remove(&reader.ota, &reader.otadata, reader.layout.otadata, keep);
         self.write(&plan, &[None, None], Some(&data), progress)?;
         Ok(DualRemoved {
+            model,
             kept,
             bootloader: restored,
+            restarts: model != Model::X4Pro,
         })
     }
 }
@@ -712,7 +735,7 @@ pub fn install_dual(
         |reader, progress| {
             if !reader.can_dual_boot() {
                 return Err(Error::Reader(format!(
-                    "dual boot works only on the Xteink X4, and this is an {}",
+                    "dual boot works only on the Xteink X4 and X4 Pro, and this is an {}",
                     reader.model.name()
                 )));
             }

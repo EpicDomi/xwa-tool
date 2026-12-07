@@ -248,7 +248,7 @@ xwa-tool flash --list                                      # firmware releases, 
 xwa-tool flash                                             # the latest release, onto the reader on USB
 xwa-tool flash --file firmware.bin --any-firmware          # any firmware file
 
-# Dual boot (X4): two firmwares, the second started with a face button held
+# Dual boot (X4, X4 Pro): two firmwares, the second started with a button held
 xwa-tool dual-boot install --first keep --second crosspoint  # keep slot 1, CrossPoint's latest in slot 2
 xwa-tool dual-boot status                                  # what is in each slot
 xwa-tool flash --slot 2 --project crosspoint --any-firmware  # update one of them
@@ -315,9 +315,9 @@ The bootloader (except for [dual boot](#dual-boot)), settings, books and SD card
 
 ### Dual boot
 
-On the X4, xwa-tool can keep two firmwares and let you pick at power-on, as the [X4 Dualbooter](https://lowio.xyz/tools/dualboot-x4/) does: the first starts as usual, the second when a face button is held as the reader starts. Open **Firmware → Dual boot** (or use `xwa-tool dual-boot`), choose what goes in each slot (keep what's there, the latest release of CPR-vCodex, CrossPoint, CrossInk, Papyrix, WitchHunt Reader or inx, or a firmware file such as TRMNL's) and turn it on.
+On the X4 and X4 Pro, xwa-tool can keep two firmwares and let you pick at power-on, as the [X4 Dualbooter](https://lowio.xyz/tools/dualboot-x4/) does for the X4: the first starts as usual, the second when a button is held as the reader starts (any face button on the X4, the right button on the X4 Pro). Open **Firmware → Dual boot** (or use `xwa-tool dual-boot`), choose what goes in each slot (keep what's there, the latest release of CPR-vCodex, CrossPoint, CrossInk, Papyrix, WitchHunt Reader or inx, or a firmware file such as TRMNL's) and turn it on.
 
-- **The bootloader is xwa-tool's own**, built from source in [`crates/xwa-flash/bootloader`](crates/xwa-flash/bootloader) (CI rebuilds it and checks it matches). It reads the face buttons the way the X4 Dualbooter's does, so a reader behaves the same with either. [How it was worked out](docs/dual-boot.md).
+- **The bootloader is xwa-tool's own**, built from source in [`crates/xwa-flash/bootloader`](crates/xwa-flash/bootloader) (CI rebuilds it and checks it matches). On the X4 it reads the face buttons the way the X4 Dualbooter's does, so a reader behaves the same with either. On the X4 Pro it reads the right button; the left one can't be used, since holding it at power-on starts the chip's download mode. [How it was worked out](docs/dual-boot.md).
 - **In a safe order:** both firmwares are written and verified first, the slot that isn't starting before the one that is, and the bootloader last. Before it's replaced, the reader's own bootloader is kept on this computer.
 - **Updating:** with dual boot on, **Install** asks which slot to put the firmware in (`--slot` on the command line), and the other firmware stays. Don't let a firmware update itself over Wi-Fi: it would write over the other one.
 - **Turning it off** keeps the firmware you choose and puts the reader's own bootloader back (or ESP-IDF's standard one, if its own wasn't kept on this computer). A reader set up by the X4 Dualbooter can be taken back too; pass `--bootloader x4-original-bootloader.bin` to restore the copy it saved.

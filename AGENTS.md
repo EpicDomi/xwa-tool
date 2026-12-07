@@ -18,12 +18,13 @@ about 380 KB RAM, no PSRAM) are supported through the compact profile.
 - `crates/xwa-flash`: installs firmware on the e-reader over USB
   (espflash): firmware image checks (`image.rs`), the Xteink partition
   layouts and OTA data (`layout.rs`), GitHub releases and the firmware
-  projects they come from (`release.rs`), dual boot on the X4
-  (`dualboot.rs`), and the reader itself (`device.rs`). Installing writes
+  projects they come from (`release.rs`), dual boot on the X4 and X4
+  Pro (`dualboot.rs`), and the reader itself (`device.rs`). Installing writes
   only the app slot not in use and then the OTA data. Dual boot also writes
-  the bootloader, last, from `bootloader/` (ESP-IDF projects: run
-  `build.sh` with ESP-IDF 5.5.6 after changing them and commit the `.bin`
-  files; CI checks that they match). See `docs/dual-boot.md`.
+  the bootloader, last, from `bootloader/` (ESP-IDF projects built
+  per reader with `-D XWA_READER=x4|x4pro`: run `build.sh` with ESP-IDF
+  5.5.6 after changing them and commit the `.bin` files; CI checks that
+  they match). See `docs/dual-boot.md`.
 - `crates/xwa-cli`: the `xwa-tool` command line.
 - `crates/xwa-gui`: the `xwa-tool-gui` desktop app (iced), drawn as the
   e-reader: `device.rs` (the cases and keys of each model, and whether the

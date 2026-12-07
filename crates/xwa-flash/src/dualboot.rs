@@ -1,10 +1,10 @@
-//! Dual boot on the X4: two firmwares in its two slots, the first starting
-//! when the reader is switched on, the second when a face button is held as
-//! it starts.
+//! Dual boot on the X4 and X4 Pro: two firmwares in the reader's two slots,
+//! the first starting when the reader is switched on, the second when a
+//! button is held as it starts ([`button`]).
 //!
-//! It takes a bootloader that chooses the slot by the buttons (ours, built
-//! from source in `bootloader/`, which does what the X4 Dualbooter's does;
-//! see docs/dual-boot.md). The partition table, settings and SD card stay
+//! It takes a bootloader that chooses the slot by the button (ours, built
+//! from source in `bootloader/`; on the X4 it does what the X4 Dualbooter's
+//! does; see docs/dual-boot.md). The partition table, settings and SD card stay
 //! as they are. The bootloader is the one part a failed write could leave
 //! the reader unable to start from (until it is installed again over USB),
 //! so it is written last, after both firmwares are written and verified,
@@ -15,21 +15,52 @@ use std::path::PathBuf;
 use crate::layout::{self, Ota, State};
 use crate::{Model, image};
 
-/// xwa-tool's dual bootloader for the X4 (`bootloader/dualboot`).
-pub const BOOTLOADER: &[u8] = include_bytes!("../bootloader/dualboot.bin");
-/// ESP-IDF's own bootloader, built for the X4 (`bootloader/plain`): put back
-/// when dual boot is taken off and the reader's own was not kept.
-pub const PLAIN: &[u8] = include_bytes!("../bootloader/plain.bin");
+/// xwa-tool's dual bootloader for each reader (`bootloader/dualboot`).
+const X4_DUAL: &[u8] = include_bytes!("../bootloader/x4-dualboot.bin");
+const X4PRO_DUAL: &[u8] = include_bytes!("../bootloader/x4pro-dualboot.bin");
+/// ESP-IDF's own bootloader, built for each reader (`bootloader/plain`).
+const X4_PLAIN: &[u8] = include_bytes!("../bootloader/x4-plain.bin");
+const X4PRO_PLAIN: &[u8] = include_bytes!("../bootloader/x4pro-plain.bin");
+
+/// xwa-tool's dual bootloader for `model`, if dual boot works on it.
+pub fn bootloader(model: Model) -> Option<&'static [u8]> {
+    match model {
+        Model::X4 => Some(X4_DUAL),
+        Model::X4Pro => Some(X4PRO_DUAL),
+        Model::X3 => None,
+    }
+}
+
+/// ESP-IDF's own bootloader for `model`: put back when dual boot is taken
+/// off and the reader's own was not kept.
+pub fn plain(model: Model) -> Option<&'static [u8]> {
+    match model {
+        Model::X4 => Some(X4_PLAIN),
+        Model::X4Pro => Some(X4PRO_PLAIN),
+        Model::X3 => None,
+    }
+}
+
+/// The button held as the reader starts to start the second firmware: one
+/// of the X4's face buttons (the bootloader reads their resistor ladder),
+/// or the X4 Pro's right button (GPIO7; the left one, GPIO0, would start
+/// the chip's download mode instead).
+pub fn button(model: Model) -> &'static str {
+    match model {
+        Model::X4Pro => "the right button",
+        Model::X4 | Model::X3 => "a face button",
+    }
+}
 
 /// The bootloader's room in the flash: from the start to the partition
 /// table. It is always written whole, so nothing of a longer bootloader is
 /// left after a shorter one.
 pub const WINDOW: u32 = layout::TABLE_AT;
 
-/// The models dual boot works on: the X4, whose face buttons the
-/// bootloader reads.
+/// The models dual boot works on: the X4 and X4 Pro, whose buttons the
+/// bootloader reads. (The X3's are not known well enough.)
 pub fn supported(model: Model) -> bool {
-    model == Model::X4
+    bootloader(model).is_some()
 }
 
 /// Which bootloader a reader has.
@@ -228,22 +259,27 @@ mod tests {
 
     #[test]
     fn the_committed_bootloaders_are_what_they_say() {
-        assert_eq!(Bootloader::identify(BOOTLOADER), Bootloader::Dual);
-        assert!(contains(BOOTLOADER, PAPERPAW), "it tells PaperPaw too");
-        assert_eq!(Bootloader::identify(PLAIN), Bootloader::Single);
-        assert!(check_bootloader(PLAIN, Model::X4).is_ok());
-        assert!(check_bootloader(BOOTLOADER, Model::X4).is_err());
-        assert!(check_bootloader(PLAIN, Model::X4Pro).is_err());
-        for b in [BOOTLOADER, PLAIN] {
-            // ESP32-C3, DIO, 80 MHz, 16 MB: the X4's.
-            assert_eq!(&b[..4], &[0xE9, b[1], 2, 0x4F]);
-            assert_eq!(u16::from_le_bytes([b[12], b[13]]), 5);
-            assert!(b.len() < WINDOW as usize);
+        for (model, other) in [(Model::X4, Model::X4Pro), (Model::X4Pro, Model::X4)] {
+            let dual = bootloader(model).unwrap();
+            let plain = plain(model).unwrap();
+            assert_eq!(Bootloader::identify(dual), Bootloader::Dual);
+            assert!(contains(dual, PAPERPAW), "it tells PaperPaw too");
+            assert_eq!(Bootloader::identify(plain), Bootloader::Single);
+            assert!(check_bootloader(plain, model).is_ok());
+            assert!(check_bootloader(dual, model).is_err());
+            assert!(check_bootloader(plain, other).is_err(), "another chip's");
+            for b in [dual, plain] {
+                // DIO, 80 MHz, 16 MB, for the reader's chip.
+                assert_eq!(&b[..4], &[0xE9, b[1], 2, 0x4F]);
+                assert_eq!(u16::from_le_bytes([b[12], b[13]]), model.chip().image_id());
+                assert!(b.len() < WINDOW as usize);
+            }
         }
+        assert!(!supported(Model::X3));
         let mut lowio = vec![0xE9; 64];
         lowio.extend_from_slice(b"[x4boot] face %s raw %d, slot %d");
         assert_eq!(Bootloader::identify(&lowio), Bootloader::X4boot);
-        assert_eq!(Bootloader::identify(&window(PLAIN)), Bootloader::Single);
+        assert_eq!(Bootloader::identify(&window(X4_PLAIN)), Bootloader::Single);
     }
 
     #[test]

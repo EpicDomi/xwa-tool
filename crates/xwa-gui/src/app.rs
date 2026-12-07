@@ -62,7 +62,8 @@ pub enum Screen {
     Italic,
     /// Installing firmware on the e-reader over USB.
     Firmware,
-    /// Two firmwares on the X4, the second started with a face button held.
+    /// Two firmwares on the X4 or X4 Pro, the second started with a button
+    /// held.
     DualBoot,
     /// An archive opened for reading: its search, and ways in.
     Read,
@@ -285,19 +286,24 @@ impl DualBoot {
         }
     }
 
-    /// The release of project `i` to install on the X4, if there is one.
-    pub fn release(&self, i: usize) -> Option<&Release> {
+    /// The release of project `i` to install on `model`, if there is one.
+    pub fn release(&self, i: usize, model: xwa_flash::Model) -> Option<&Release> {
         let releases = self.releases.get(i)?.as_ref()?.as_ref().ok()?;
         let project = xwa_flash::release::PROJECTS.get(i)?;
-        let with_x4: Vec<_> = releases
+        let with_firmware: Vec<_> = releases
             .iter()
-            .filter(|r| project.firmware(r, xwa_flash::Model::X4).is_some())
+            .filter(|r| project.firmware(r, model).is_some())
             .cloned()
             .collect();
-        let latest = xwa_flash::release::latest(&with_x4)?.tag.clone();
+        let latest = xwa_flash::release::latest(&with_firmware)?.tag.clone();
         releases.iter().find(|r| r.tag == latest)
     }
 }
+
+/// What to do once firmware is written on a reader that cannot be restarted
+/// over USB (the X4 Pro).
+const UNPLUG: &str = " Unplug the USB cable, plug it in again, and hold the power button until \
+                      the reader starts.";
 
 /// How a firmware job on a worker thread ended well.
 #[derive(Debug, Clone)]
@@ -2619,14 +2625,16 @@ impl App {
                     done.model.name()
                 );
                 if done.slot == 1 {
-                    said += " Hold a face button while the reader starts to start it.";
+                    said += &format!(
+                        " Hold {} while the reader starts to start it.",
+                        xwa_flash::dualboot::button(done.model)
+                    );
                 }
             }
             if done.restarts {
                 said += " It is restarting.";
             } else {
-                said += " Unplug the USB cable, plug it in again, and hold the power \
-                          button until the reader starts.";
+                said += UNPLUG;
             }
             Ok(Outcome::Said(said))
         })
@@ -2726,6 +2734,27 @@ impl App {
         })
     }
 
+    /// The reader the Dual boot screen is for: the one looked at, else the
+    /// device chosen in Settings.
+    pub(crate) fn dual_model(&self) -> xwa_flash::Model {
+        match (self.dual.looked(), self.prefs.model) {
+            (Some(r), _) => r.model,
+            (None, Model::X4Pro) => xwa_flash::Model::X4Pro,
+            (None, Model::X4) => xwa_flash::Model::X4,
+            (None, Model::X3) => xwa_flash::Model::X3,
+        }
+    }
+
+    /// The release of project `i` the Dual boot screen would install.
+    pub(crate) fn dual_release(&self, i: usize) -> Option<&Release> {
+        self.dual.release(i, self.dual_model())
+    }
+
+    /// The button that starts the second firmware, in words.
+    pub(crate) fn dual_button(&self) -> &'static str {
+        xwa_flash::dualboot::button(self.dual_model())
+    }
+
     /// What will go into a slot, in a few words.
     pub(crate) fn slot_name(&self, slot: usize) -> String {
         match &self.dual.choice[slot] {
@@ -2735,7 +2764,7 @@ impl App {
             },
             SlotChoice::Project(i) => {
                 let name = xwa_flash::release::PROJECTS[*i].name;
-                match self.dual.release(*i) {
+                match self.dual_release(*i) {
                     Some(r) => format!("{name} {}", r.tag),
                     None => name.to_string(),
                 }
@@ -2749,7 +2778,7 @@ impl App {
     pub(crate) fn can_install_dual(&self) -> bool {
         let ready = |slot: usize| match &self.dual.choice[slot] {
             SlotChoice::Keep => self.dual.looked().is_none_or(|r| r.slots[slot].firmware),
-            SlotChoice::Project(i) => self.dual.release(*i).is_some(),
+            SlotChoice::Project(i) => self.dual_release(*i).is_some(),
             SlotChoice::File(_) => true,
         };
         let model_ok = self
@@ -2777,7 +2806,7 @@ impl App {
         for slot in 0..2 {
             sources[slot] = match &self.dual.choice[slot] {
                 SlotChoice::Keep => None,
-                SlotChoice::Project(i) => match self.dual.release(*i) {
+                SlotChoice::Project(i) => match self.dual_release(*i) {
                     Some(r) => Some(Source::Release(&PROJECTS[*i], r.clone())),
                     None => return Task::none(),
                 },
@@ -2795,12 +2824,16 @@ impl App {
         self.firmware_job(true, move |progress| {
             let done = device::install_dual(&port, &sources, progress)?;
             // The confirmation said where the reader's own bootloader is kept.
-            let said = format!(
-                "Dual boot is on: {} starts normally, {} with a face button held. Update \
-                 them here, not over Wi-Fi: a firmware updating itself writes over the other.",
+            let mut said = format!(
+                "Dual boot is on: {} starts normally, {} with {} held. Update them here, not \
+                 over Wi-Fi: a firmware updating itself writes over the other.",
                 done.slots[0].label(),
-                done.slots[1].label()
+                done.slots[1].label(),
+                xwa_flash::dualboot::button(done.model)
             );
+            if !done.restarts {
+                said += UNPLUG;
+            }
             Ok(Outcome::Said(said))
         })
     }
@@ -2823,6 +2856,9 @@ impl App {
                                     this computer)."
                 }
             };
+            if !done.restarts {
+                said += UNPLUG;
+            }
             Ok(Outcome::Said(said))
         })
     }

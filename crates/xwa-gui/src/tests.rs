@@ -1357,7 +1357,7 @@ fn screens() {
         ));
         snap(&a, &dir, &format!("{tag}-firmware-done"));
         a.install = Job::Idle;
-        if model == Model::X4 {
+        if matches!(model, Model::X4 | Model::X4Pro) {
             let _ = a.update(Message::Installing(Event::Done(Ok(
                 crate::app::Outcome::ChooseSlot([
                     "CPR-vCodex 1.6.0.2".into(),
@@ -1367,6 +1367,7 @@ fn screens() {
             snap(&a, &dir, &format!("{tag}-firmware-which-slot"));
             let _ = a.update(Message::ClosePopup);
             let mut d = dual_boot_app();
+            d.prefs.model = model;
             snap(&d, &dir, &format!("{tag}-dualboot"));
             let _ = d.update(Message::Choose(Choice::Slot(1)));
             snap(&d, &dir, &format!("{tag}-dualboot-choose"));
@@ -1379,10 +1380,12 @@ fn screens() {
             d.popup = None;
             d.install = running(0.3, 2, "Writing the second firmware");
             snap(&d, &dir, &format!("{tag}-dualboot-installing"));
-            d.install = Job::Finished(Ok("Dual boot is on: CPR-vCodex 1.6.0.2 starts \
-                normally, CrossPoint 2.0.1 with a face button held. Update them here, not \
-                over Wi-Fi: a firmware updating itself writes over the other."
-                .into()));
+            d.install = Job::Finished(Ok(format!(
+                "Dual boot is on: CPR-vCodex 1.6.0.2 starts normally, CrossPoint 2.0.1 with {} \
+                 held. Update them here, not over Wi-Fi: a firmware updating itself writes \
+                 over the other.",
+                d.dual_button()
+            )));
             snap(&d, &dir, &format!("{tag}-dualboot-done"));
         }
         let _ = a.update(Message::Open(Screen::Home));
@@ -1658,7 +1661,11 @@ fn dual_boot_app() -> App {
         1,
         Ok(vec![
             release_with("v2.1.0rc", true, &["crosspoint-2.1.0rc-x3-x4.bin"]),
-            release_with("v2.0.1", false, &["crosspoint-2.0.1-x3-x4.bin"]),
+            release_with(
+                "v2.0.1",
+                false,
+                &["crosspoint-2.0.1-x3-x4.bin", "crosspoint-2.0.1-x4pro.bin"],
+            ),
         ]),
     ));
     let _ = app.update(Message::ProjectReleases(
@@ -1670,15 +1677,57 @@ fn dual_boot_app() -> App {
 }
 
 #[test]
-fn dual_boot_is_offered_on_the_x4_only() {
-    let has = |model: Model| {
+fn dual_boot_is_offered_on_the_x4_and_x4_pro() {
+    let row = |model: Model| {
         let mut app = app(model);
         let _ = app.update(Message::Open(Screen::Firmware));
-        app.page().rows.iter().any(|r| r.title == "Dual boot")
+        app.page().rows.into_iter().find(|r| r.title == "Dual boot")
     };
-    assert!(has(Model::X4));
-    assert!(!has(Model::X4Pro));
-    assert!(!has(Model::X3));
+    let x4 = row(Model::X4).unwrap();
+    assert!(x4.subtitle.unwrap().contains("a face button"));
+    let pro = row(Model::X4Pro).unwrap();
+    assert!(pro.subtitle.unwrap().contains("the right button"));
+    assert!(row(Model::X3).is_none());
+}
+
+#[test]
+fn the_x4_pro_takes_each_project_s_firmware_for_it() {
+    let mut app = app(Model::X4Pro);
+    let _ = app.update(Message::Open(Screen::Firmware));
+    let _ = app.update(Message::Open(Screen::DualBoot));
+    let _ = app.update(Message::ProjectReleases(
+        1,
+        Ok(vec![
+            // The newest has no X4 Pro firmware: the one before is taken.
+            release_with("v2.0.2", false, &["crosspoint-2.0.2-x3-x4.bin"]),
+            release_with(
+                "v2.0.1",
+                false,
+                &["crosspoint-2.0.1-x3-x4.bin", "crosspoint-2.0.1-x4pro.bin"],
+            ),
+        ]),
+    ));
+    let _ = app.update(Message::ProjectReleases(
+        5,
+        Ok(vec![release_with("1.0.19", false, &["firmware.bin"])]),
+    ));
+    assert_eq!(app.dual_release(1).unwrap().tag, "v2.0.1");
+    assert!(app.dual_release(5).is_none(), "inx has no X4 Pro firmware");
+    let _ = app.update(Message::Choose(Choice::Slot(1)));
+    let rows = app.popup_rows(app.popup.unwrap());
+    let inx = rows.iter().find(|r| r.title == "inx").unwrap();
+    assert_eq!(
+        inx.subtitle.as_deref(),
+        Some("No release for the Xteink X4 Pro")
+    );
+    let _ = app.update(Message::ClosePopup);
+    let second = app
+        .page()
+        .rows
+        .into_iter()
+        .find(|r| r.title == "Second firmware")
+        .unwrap();
+    assert!(second.subtitle.unwrap().ends_with("hold the right button"));
 }
 
 #[test]
