@@ -71,7 +71,8 @@ pub enum Bootloader {
     Single,
     /// xwa-tool's dual bootloader.
     Dual,
-    /// The X4 Dualbooter's (lowio.xyz), which works the same way.
+    /// The X4 Dualbooter's (lowio.xyz): it starts the second slot while a
+    /// face button is held and the first otherwise.
     X4boot,
     /// Another that starts two firmwares, carrying PaperPaw's marker.
     OtherDual,
@@ -99,7 +100,7 @@ impl Bootloader {
         }
     }
 
-    /// Whether it starts the second slot with a face button held.
+    /// Whether it starts either of two firmwares by a button held.
     pub fn is_dual(self) -> bool {
         self != Bootloader::Single
     }
@@ -183,6 +184,18 @@ pub enum Write {
 /// written; the OTA data then selects the first slot, as the dual
 /// bootloader would; and the bootloader comes last, once both firmwares
 /// are written and verified (each write is verified before the next).
+/// The writes that put new firmware into `slot` of a reader with dual boot:
+/// the firmware, then the OTA data selecting the slot (unless it does), so
+/// the firmware installed is the one that starts, as if the button had been
+/// held for it. The other slot is left alone.
+pub fn plan_update(ota: &Ota, otadata: &[u8], otadata_at: u32, slot: usize) -> Vec<Write> {
+    let mut plan = vec![Write::Firmware(slot)];
+    if let Some((at, sector)) = ota.select(otadata, otadata_at, slot, State::Valid) {
+        plan.push(Write::Ota(at, sector));
+    }
+    plan
+}
+
 pub fn plan_install(
     ota: &Ota,
     otadata: &[u8],
@@ -331,6 +344,27 @@ mod tests {
         let plan = plan_install(&ota, &blank, 0xE000, [true, true], true);
         assert!(matches!(plan[0], Write::Firmware(1)));
         assert_eq!(boots(&plan, blank), 0);
+    }
+
+    #[test]
+    fn firmware_installed_into_a_slot_is_what_starts() {
+        // Slot 0 starts; new firmware for slot 1, then the OTA data to it.
+        let data = otadata(&[0]);
+        let ota = Ota::parse(&data).unwrap();
+        let plan = plan_update(&ota, &data, 0xE000, 1);
+        assert!(matches!(
+            plan[..],
+            [Write::Firmware(1), Write::Ota(0xF000, _)]
+        ));
+        assert_eq!(boots(&plan, data.clone()), 1);
+        // Into the slot that starts already: the firmware only.
+        assert_eq!(plan_update(&ota, &data, 0xE000, 0), [Write::Firmware(0)]);
+        // Slot 1 starts; new firmware for slot 0.
+        let data = otadata(&[0, 1]);
+        let ota = Ota::parse(&data).unwrap();
+        let plan = plan_update(&ota, &data, 0xE000, 0);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(boots(&plan, data), 0);
     }
 
     #[test]

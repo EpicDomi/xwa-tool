@@ -3,15 +3,18 @@
  * (ESP32-S3).
  *
  * ESP-IDF's second-stage bootloader with its start replaced: it reads a
- * button once and boots the first app slot (ota_0) or, with the button
- * held, the second (ota_1). It then makes the OTA data say so, so each
- * firmware finds itself the running OTA slot.
+ * button once as the reader starts. Up, it boots the app slot the OTA data
+ * selects, as ESP-IDF's own bootloader would. Held, it boots the other
+ * slot and makes the OTA data select it, so that firmware starts from then
+ * on, until the button is held again; each firmware finds itself the
+ * running OTA slot.
  *
- * On the X4 it does what the X4 Dualbooter's bootloader does (lowio.xyz,
- * "x4boot"), worked out from that binary; see docs/dual-boot.md. The face
- * buttons are read the same way, with the same thresholds, so a reader
- * behaves the same with either. The X4 Pro has no face-button ladder: its
- * Right key, a plain GPIO, is read instead, with the same timing.
+ * On the X4 the face buttons are read the way the X4 Dualbooter's
+ * bootloader reads them (lowio.xyz, "x4boot"), worked out from that binary,
+ * with the same thresholds; see docs/dual-boot.md. x4boot boots the first
+ * slot unless a button is held; this one switches instead. The X4 Pro has
+ * no face-button ladder: its Right key, a plain GPIO, is read instead,
+ * with the same timing.
  */
 #include <stdbool.h>
 #include <string.h>
@@ -57,7 +60,7 @@ __attribute__((used)) static const char MARKERS[] = "xwa-dualboot:1\0paperpaw-du
 /* A sample this low is a button down; the median must be lower still. */
 #define DOWN_SAMPLE 3800
 #define DOWN_MEDIAN 3700
-/* Too few good samples to tell: the first slot. */
+/* Too few good samples to tell: up. */
 #define MIN_SAMPLES 15
 
 /*
@@ -269,18 +272,26 @@ void __attribute__((noreturn)) call_start_cpu0(void)
         bootloader_reset();
     }
 
+    // The slot ESP-IDF's bootloader would boot: the OTA data's, else the
+    // first.
+    int current = bootloader_utility_get_selected_boot_partition(&bs);
+    if (current == INVALID_INDEX) {
+        bootloader_reset();
+    }
     int raw;
-    int slot = button_held(&raw) ? 1 : 0;
-    ESP_LOGI(TAG, BUTTON " %s raw %d, slot %d", slot ? "down" : "up", raw, slot);
-
-    if (bs.ota_info.offset != 0 && bs.ota_info.size >= 2 * SPI_FLASH_SEC_SIZE
-        && (uint32_t)slot < bs.app_count) {
-        if (has_image(&bs.ota[slot])) {
-            select_in_otadata(&bs, slot);
+    bool held = button_held(&raw);
+    int slot = current;
+    if (held && bs.app_count >= 2 && bs.ota_info.offset != 0
+        && bs.ota_info.size >= 2 * SPI_FLASH_SEC_SIZE) {
+        int other = current == 1 ? 0 : 1;
+        if (has_image(&bs.ota[other])) {
+            select_in_otadata(&bs, other);
+            slot = other;
         } else {
-            ESP_LOGW(TAG, "slot %d has no image header, otadata left alone", slot);
+            ESP_LOGW(TAG, "slot %d has no image header, staying", other);
         }
     }
+    ESP_LOGI(TAG, BUTTON " %s raw %d, slot %d", held ? "down" : "up", raw, slot);
 
     // Boots the slot; ESP-IDF falls back to another if it will not start.
     bootloader_utility_load_boot_image(&bs, slot);

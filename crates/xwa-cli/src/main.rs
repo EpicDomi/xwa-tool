@@ -46,11 +46,13 @@ enum DualBootAction {
     /// releases (`crosspoint@v2.0.1`), or a firmware file. The reader's
     /// own bootloader is kept on this computer, to put back with `remove`.
     Install {
-        /// The firmware that starts normally (slot 1).
+        /// The first firmware (slot 1), which starts until the button is
+        /// held.
         #[arg(long)]
         first: String,
-        /// The firmware that starts with a button held (slot 2): a face
-        /// button on the X4, the right button on the X4 Pro.
+        /// The second firmware (slot 2): holding a button as the reader
+        /// starts switches to it (a face button on the X4, the right button
+        /// on the X4 Pro), and back.
         #[arg(long)]
         second: String,
         /// The reader's serial port, when more than one is connected.
@@ -189,17 +191,18 @@ enum Command {
         /// Allow firmware other than the releases (any valid firmware file).
         #[arg(long)]
         any_firmware: bool,
-        /// With dual boot, the slot to install into: 1 (starts normally) or
-        /// 2 (starts with a button held).
+        /// With dual boot, the slot to install into: 1 or 2. The firmware
+        /// installed is the one that starts, until the button is held.
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
         slot: Option<u8>,
         /// The reader's serial port, when more than one is connected.
         #[arg(long)]
         port: Option<String>,
     },
-    /// Two firmwares on an Xteink X4 or X4 Pro: the first starts when it is
-    /// switched on, the second when a button is held as it starts (a face
-    /// button on the X4, the right button on the X4 Pro).
+    /// Two firmwares on an Xteink X4 or X4 Pro. One starts each time it is
+    /// switched on; holding a button as it starts switches to the other,
+    /// which then starts each time (a face button on the X4, the right
+    /// button on the X4 Pro).
     DualBoot {
         #[command(subcommand)]
         action: DualBootAction,
@@ -926,10 +929,11 @@ fn flash(args: &FlashArgs) -> CliResult {
     })
     .map_err(|e| -> Box<dyn Error> {
         match e {
-            FlashError::ChooseSlot(_) => "the reader has dual boot (two firmwares): choose the \
-                 slot with --slot 1 (starts normally) or --slot 2 (starts with a button \
-                 held)"
-                .into(),
+            FlashError::ChooseSlot([first, second]) => format!(
+                "the reader has dual boot (two firmwares): choose the slot with --slot 1 \
+                 (now {first}) or --slot 2 (now {second})"
+            )
+            .into(),
             e => e.into(),
         }
     })?;
@@ -946,9 +950,10 @@ fn flash(args: &FlashArgs) -> CliResult {
         installed.slot + 1,
         label(&installed.previous)
     );
-    if installed.dual && installed.slot == 1 {
+    if installed.dual {
         println!(
-            "Hold {} while the reader starts to start it.",
+            "It starts from now on; hold {} while the reader starts to switch to the other \
+             firmware.",
             xwa_flash::dualboot::button(installed.model)
         );
     }
@@ -998,21 +1003,28 @@ fn dual_boot(action: DualBootAction) -> CliResult {
             let port = choose_port(port.as_deref())?;
             let reader = device::inspect(&port)?;
             println!("{} on {}", reader.model.name(), port.name);
+            let button = dualboot::button(reader.model);
             if !reader.can_dual_boot() {
                 println!("Dual boot: works only on the X4 and X4 Pro");
             } else {
                 println!("Dual boot: {}", reader.bootloader.describe());
+                if reader.bootloader.is_dual() && !reader.has_current_dual() {
+                    println!(
+                        "  (`xwa-tool dual-boot install --first keep --second keep` puts this \
+                         version's bootloader on, which switches firmware with {button} held)"
+                    );
+                }
             }
-            let dual = reader.bootloader.is_dual();
             for (i, slot) in reader.slots.iter().enumerate() {
-                let note = match (dual, i) {
-                    (true, 0) => " (starts normally)",
-                    (true, _) => match reader.model {
-                        xwa_flash::Model::X4Pro => " (starts with the right button held)",
-                        _ => " (starts with a face button held)",
-                    },
-                    (false, _) if i == reader.booting => " (starts)",
-                    (false, _) => "",
+                let note = match reader.bootloader {
+                    dualboot::Bootloader::X4boot if i == 0 => " (starts)".into(),
+                    dualboot::Bootloader::X4boot => format!(" (starts with {button} held)"),
+                    dualboot::Bootloader::Dual if i != reader.booting => {
+                        format!(" (hold {button} as it starts to switch to it)")
+                    }
+                    dualboot::Bootloader::OtherDual => String::new(),
+                    _ if i == reader.booting => " (starts)".into(),
+                    _ => String::new(),
                 };
                 println!("Slot {}: {}{note}", i + 1, slot.label());
             }
@@ -1034,11 +1046,12 @@ fn dual_boot(action: DualBootAction) -> CliResult {
             })?;
             progress.clear();
             println!("Dual boot is on.");
-            println!("Slot 1 (starts normally): {}", done.slots[0].label());
+            println!("Slot 1 (starts): {}", done.slots[0].label());
+            println!("Slot 2: {}", done.slots[1].label());
             println!(
-                "Slot 2 (hold {} while it starts): {}",
-                dualboot::button(done.model),
-                done.slots[1].label()
+                "Hold {} while the reader starts to switch to the other firmware; it then \
+                 starts each time, until you switch back.",
+                dualboot::button(done.model)
             );
             if let Some(path) = done.kept {
                 println!("The reader's own bootloader is kept in {}", path.display());

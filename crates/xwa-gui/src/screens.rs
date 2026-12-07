@@ -1017,11 +1017,11 @@ impl App {
             let button = self.dual_button();
             page.rows.push(
                 Row::new(Kind::Item, "Dual boot")
-                    .subtitle(format!("Two firmwares, one started with {button}"))
+                    .subtitle(format!("Two firmwares, switched with {button}"))
                     .tip(format!(
                         "Puts two firmwares on the reader, this one and another such as \
-                         CrossPoint: the first starts when the reader is switched on, the \
-                         second when {button} is held as it starts."
+                         CrossPoint. Holding {button} as the reader starts switches to the \
+                         other, which then starts each time until you switch back."
                     ))
                     .opens()
                     .on_press(Message::Open(Screen::DualBoot)),
@@ -1053,8 +1053,8 @@ impl App {
             return page;
         }
         let reader = Row::new(Kind::Item, "Reader").tip(
-            "Choose to look at what is on the reader: whether it has dual boot, and the \
-             firmware in each slot. It restarts to be looked at; nothing is written.",
+            "Choose to look at what is on the reader: whether it has dual boot, and its \
+             two firmwares. It restarts to be looked at; nothing is written.",
         );
         let reader = match (self.readers.as_slice(), &self.dual.reader) {
             ([], _) => reader.subtitle("Connect it by USB and switch it on"),
@@ -1074,12 +1074,25 @@ impl App {
         };
         let reader =
             reader.on_press_maybe((self.readers.len() == 1).then_some(Message::LookAtReader));
-        let slot = |i: usize, title: &str, when: &str, starts: &str| {
+        let button = self.dual_button();
+        // The one that starts: the reader's when it has dual boot, else the
+        // first, which starts once dual boot is turned on.
+        let starts = match self.dual.looked() {
+            Some(r) if r.bootloader.is_dual() => r.booting,
+            _ => 0,
+        };
+        let slot = |i: usize, title: &str| {
+            let when = if i == starts {
+                "starts now".to_string()
+            } else {
+                format!("hold {button}")
+            };
             Row::new(Kind::Item, title)
                 .subtitle(format!("{} · {when}", self.slot_name(i)))
                 .tip(format!(
-                    "The firmware that starts {starts}: the one there now, the latest \
-                     release of a firmware project, or a file."
+                    "The one there now, the latest release of a firmware project, or a file. \
+                     Holding {button} as the reader starts switches between the two \
+                     firmwares."
                 ))
                 .opens()
                 .on_press(Message::Choose(Choice::Slot(i)))
@@ -1087,13 +1100,8 @@ impl App {
         let on = self.dual.looked().is_some_and(|r| r.bootloader.is_dual());
         page.rows = vec![
             reader,
-            slot(0, "First firmware", "starts normally", "normally"),
-            slot(
-                1,
-                "Second firmware",
-                &format!("hold {}", self.dual_button()),
-                &format!("with {} held", self.dual_button()),
-            ),
+            slot(0, "First firmware"),
+            slot(1, "Second firmware"),
             Row::new(
                 Kind::Action,
                 if on { "Install" } else { "Turn dual boot on" },
@@ -1582,8 +1590,9 @@ impl App {
                 Job::Finished(Ok(s)) => note(s),
                 Job::Finished(Err(e)) => note(&format!("It did not work: {e}")),
                 _ => note(&format!(
-                    "Hold {} while the reader starts to start the second firmware. Books, \
-                     settings and the SD card are kept.",
+                    "Hold {} while the reader starts to switch to the other firmware. It \
+                     then starts each time, until you switch back. Books, settings and the \
+                     SD card are kept.",
                     self.dual_button()
                 )),
             },
@@ -1961,24 +1970,26 @@ impl App {
             Popup::Choose(Choice::Slot(0)) => ("First firmware", None),
             Popup::Choose(Choice::Slot(_)) => ("Second firmware", None),
             Popup::ChooseSlot => (
-                "Which slot?",
+                "In place of which?",
                 Some(format!(
-                    "The reader has dual boot. {} goes into one of its slots, in place of \
-                     the firmware there.",
+                    "The reader has dual boot. {} goes in place of one of its two \
+                     firmwares, and starts from then on.",
                     self.firmware_name()
                 )),
             ),
             Popup::InstallDual => (
                 "Turn dual boot on?",
                 Some(format!(
-                    "{} starts when the reader is switched on, and {} when {} is held as it \
-                     starts. {}Books, settings and the SD card are kept. Keep the cable plugged \
+                    "{} starts, and holding {} as the reader starts switches to {}, and \
+                     back. {}Books, settings and the SD card are kept. Keep the cable plugged \
                      in until it is done.",
                     self.slot_name(0),
-                    self.slot_name(1),
                     self.dual_button(),
-                    if self.dual.looked().is_some_and(|r| r.bootloader.is_dual()) {
+                    self.slot_name(1),
+                    if self.dual.looked().is_some_and(|r| r.has_current_dual()) {
                         ""
+                    } else if self.dual.looked().is_some_and(|r| r.bootloader.is_dual()) {
+                        "The reader's dual bootloader is replaced by this version's. "
                     } else {
                         "The reader's bootloader is replaced; its own is kept on this \
                          computer, to put back. "
@@ -2099,7 +2110,7 @@ impl App {
                     .dual
                     .looked()
                     .map(|r| r.slots[slot].label())
-                    .unwrap_or_else(|| format!("What is in slot {} now", slot + 1));
+                    .unwrap_or_else(|| "What is there now".into());
                 let mut rows = vec![
                     pick(
                         "Keep it".into(),
@@ -2324,11 +2335,11 @@ fn popup_actions(app: &App, p: Popup) -> Vec<Row<Message>> {
             Row::new(Kind::Item, "Cancel").on_press(Message::ClosePopup),
         ],
         Popup::ChooseSlot => vec![
-            Row::new(Kind::Item, "The first slot")
-                .subtitle(format!("Now {} · starts normally", app.slot_labels[0]))
+            Row::new(Kind::Item, "The first firmware")
+                .subtitle(format!("Now {}", app.slot_labels[0]))
                 .on_press(Message::InstallInto(0)),
-            Row::new(Kind::Item, "The second slot")
-                .subtitle(format!("Now {} · button held", app.slot_labels[1]))
+            Row::new(Kind::Item, "The second firmware")
+                .subtitle(format!("Now {}", app.slot_labels[1]))
                 .on_press(Message::InstallInto(1)),
             Row::new(Kind::Item, "Cancel").on_press(Message::ClosePopup),
         ],

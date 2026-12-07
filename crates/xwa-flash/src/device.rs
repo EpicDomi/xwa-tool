@@ -96,6 +96,12 @@ impl Reader {
         dualboot::supported(self.model)
     }
 
+    /// Whether its bootloader is this build of xwa-tool's dual bootloader,
+    /// so turning dual boot on would leave it as it is.
+    pub fn has_current_dual(&self) -> bool {
+        dualboot::bootloader(self.model).is_some_and(|b| self.window == dualboot::window(b))
+    }
+
     /// Where its bootloader is kept on this computer, if it was.
     pub fn kept_bootloader(&self) -> Option<PathBuf> {
         let path = dualboot::backup_path(self.mac.as_deref()?)?;
@@ -131,8 +137,8 @@ pub struct Installed {
     /// Whether the reader restarts by itself; the X4 Pro's ESP32-S3 cannot
     /// be restarted over USB, so it is unplugged and switched on again.
     pub restarts: bool,
-    /// Whether the reader has dual boot, so that it starts the first slot
-    /// unless a button is held ([`dualboot::button`]).
+    /// Whether the reader has dual boot: it starts this firmware until
+    /// a button is held as it starts ([`dualboot::button`]).
     pub dual: bool,
 }
 
@@ -351,8 +357,9 @@ impl Session {
     /// it had.
     ///
     /// With dual boot on, `slot` says which slot it goes into (the other
-    /// firmware stays), and the OTA data is left to the bootloader;
-    /// without, it must be `None`.
+    /// firmware stays), and the OTA data then selects that slot, so the
+    /// firmware installed is the one that starts; without, it must be
+    /// `None`.
     pub fn install(
         mut self,
         firmware: &[u8],
@@ -371,7 +378,15 @@ impl Session {
                     .switch(&self.reader.otadata, self.reader.layout.otadata);
                 (to, vec![Write::Firmware(to), Write::Ota(at, sector)])
             }
-            (true, Some(to)) if to < 2 => (to, vec![Write::Firmware(to)]),
+            (true, Some(to)) if to < 2 => (
+                to,
+                dualboot::plan_update(
+                    &self.reader.ota,
+                    &self.reader.otadata,
+                    self.reader.layout.otadata,
+                    to,
+                ),
+            ),
             (true, Some(to)) => {
                 return Err(Error::Reader(format!(
                     "the reader has slots 1 and 2, not {}",
@@ -395,9 +410,10 @@ impl Session {
     }
 
     /// Turns dual boot on: puts `firmware[i]` into slot `i`, or keeps the
-    /// firmware there when it is `None`, and the dual bootloader on (unless
-    /// the reader has one). The reader's own bootloader is first kept on
-    /// this computer, to put back when dual boot is taken off. See
+    /// firmware there when it is `None`, and xwa-tool's dual bootloader on
+    /// (unless the reader has this very one). The reader's own bootloader
+    /// is first kept on this computer, to put back when dual boot is taken
+    /// off. The first firmware is then the one that starts. See
     /// [`dualboot::plan_install`] for the order of the writes.
     pub fn install_dual(
         mut self,
@@ -431,9 +447,14 @@ impl Session {
             }
         }
         let reader = &self.reader;
-        let replace = !reader.bootloader.is_dual();
+        let model = reader.model;
+        let dual = dualboot::bootloader(model).expect("dual boot works on it");
+        // Any bootloader but this build of xwa-tool's is replaced, so every
+        // reader switches the same way. Only the reader's own, single one is
+        // kept: a dual one is no use to go back to.
+        let replace = !reader.has_current_dual();
         let mut kept = None;
-        if replace {
+        if reader.bootloader == Bootloader::Single {
             let path = reader
                 .mac
                 .as_deref()
@@ -467,8 +488,6 @@ impl Session {
             [firmware[0].is_some(), firmware[1].is_some()],
             replace,
         );
-        let model = self.reader.model;
-        let dual = dualboot::bootloader(model).expect("dual boot works on it");
         self.write(&plan, &firmware, Some(dual), progress)?;
         Ok(DualInstalled {
             model,
@@ -747,7 +766,7 @@ pub fn install_dual(
             }
             // The slot not booting is written first, if it is written.
             let other = 1 - reader.booting;
-            let first = match (&out[other], &out[1 - other], reader.bootloader.is_dual()) {
+            let first = match (&out[other], &out[1 - other], reader.has_current_dual()) {
                 (Some(_), _, _) => Part::Firmware(other),
                 (None, Some(_), _) => Part::Firmware(1 - other),
                 (None, None, false) => Part::Bootloader,

@@ -62,8 +62,8 @@ pub enum Screen {
     Italic,
     /// Installing firmware on the e-reader over USB.
     Firmware,
-    /// Two firmwares on the X4 or X4 Pro, the second started with a button
-    /// held.
+    /// Two firmwares on the X4 or X4 Pro, a button held as it starts
+    /// switching between them.
     DualBoot,
     /// An archive opened for reading: its search, and ways in.
     Read,
@@ -2620,16 +2620,12 @@ impl App {
             let mut said = format!("{what} is installed on the {}.", done.model.name());
             if done.dual {
                 said = format!(
-                    "{what} is installed in the {} slot of the {}.",
+                    "{what} is installed as the {} firmware of the {}, and starts from now on. \
+                     Hold {} as the reader starts to switch to the other.",
                     if done.slot == 0 { "first" } else { "second" },
-                    done.model.name()
+                    done.model.name(),
+                    xwa_flash::dualboot::button(done.model)
                 );
-                if done.slot == 1 {
-                    said += &format!(
-                        " Hold {} while the reader starts to start it.",
-                        xwa_flash::dualboot::button(done.model)
-                    );
-                }
             }
             if done.restarts {
                 said += " It is restarting.";
@@ -2825,11 +2821,12 @@ impl App {
             let done = device::install_dual(&port, &sources, progress)?;
             // The confirmation said where the reader's own bootloader is kept.
             let mut said = format!(
-                "Dual boot is on: {} starts normally, {} with {} held. Update them here, not \
-                 over Wi-Fi: a firmware updating itself writes over the other.",
+                "Dual boot is on, starting {}. Hold {} as the reader starts to switch to {}, \
+                 and again to switch back. Update them here, not over Wi-Fi: a firmware \
+                 updating itself writes over the other.",
                 done.slots[0].label(),
-                done.slots[1].label(),
-                xwa_flash::dualboot::button(done.model)
+                xwa_flash::dualboot::button(done.model),
+                done.slots[1].label()
             );
             if !done.restarts {
                 said += UNPLUG;
