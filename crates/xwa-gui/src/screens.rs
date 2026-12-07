@@ -827,6 +827,22 @@ impl App {
             return page;
         }
         let readable = matches!(self.zim_info, Some(Ok(_)));
+        // Stopped or failed: trying again comes first, where it is seen, as
+        // copying does after a conversion that worked.
+        if let Job::Finished(Err(_)) = &self.conversion {
+            page.bottom = 150.0;
+            page.rows = vec![
+                Row::new(Kind::Action, "Try again")
+                    .on_press_maybe(readable.then_some(Message::Convert)),
+                Row::new(Kind::Item, "Change settings")
+                    .subtitle("Or convert for another device")
+                    .on_press(Message::ConvertAgain),
+                Row::new(Kind::Item, "Convert another file")
+                    .opens()
+                    .on_press(Message::ChooseZim),
+            ];
+            return page;
+        }
         page.rows = vec![
             Row::new(Kind::Item, "File")
                 .subtitle(file_name(zim))
@@ -890,19 +906,8 @@ impl App {
                 .tip(rare_tip())
                 .value(on_off(self.rare_characters))
                 .on_press(Message::ToggleRare),
-            Row::new(
-                Kind::Action,
-                if matches!(self.conversion, Job::Finished(Err(_))) {
-                    "Try again"
-                } else {
-                    "Convert"
-                },
-            )
-            .on_press_maybe(readable.then_some(Message::Convert)),
+            Row::new(Kind::Action, "Convert").on_press_maybe(readable.then_some(Message::Convert)),
         ];
-        if matches!(self.conversion, Job::Finished(Err(_))) {
-            page.bottom = 96.0;
-        }
         page
     }
 
@@ -1454,6 +1459,7 @@ impl App {
         match self.screen {
             Screen::Convert => match &self.conversion {
                 Job::Finished(Ok(s)) => note(&format!("Done. {s}")),
+                Job::Finished(Err(e)) if e == crate::app::STOPPED => note(e),
                 Job::Finished(Err(e)) => note(&format!("It did not work: {e}")),
                 _ => Space::new().into(),
             },

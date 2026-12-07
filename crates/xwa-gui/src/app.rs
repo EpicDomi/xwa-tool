@@ -33,6 +33,10 @@ const FIT: f32 = 0.92;
 const MONITOR_TRIES: u8 = 10;
 /// The smallest the device can be drawn.
 pub const MIN_ZOOM: f32 = 0.4;
+
+/// What a conversion stopped on request says, rather than "It did not
+/// work".
+pub(crate) const STOPPED: &str = "Stopped before it finished.";
 /// How long after the last resize the window settles round the device.
 const SETTLE: Duration = Duration::from_millis(300);
 /// How long size reports may lag behind the app's own resizing.
@@ -1993,7 +1997,7 @@ impl App {
                     self.refresh_drives();
                 }
                 self.conversion = Job::Finished(match result {
-                    Err(e) if e == "cancelled" => Err("Conversion stopped.".into()),
+                    Err(e) if e == "cancelled" => Err(STOPPED.into()),
                     other => other,
                 });
                 self.focus = self.first_focusable();
