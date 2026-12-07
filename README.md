@@ -297,7 +297,7 @@ xwa-tool dump wiki.xwa --title "Pythagorean theorem" --formulas page.html
 
 xwa-tool installs the reader's firmware over USB the same way the CrossPoint web installer does, with extra checks. Nothing is written until everything checks out:
 
-1. **The reader is recognised.** Its partition table must exactly match the X4, X3 or X4 Pro layout, and its chip must be that model's (ESP32-C3, or ESP32-S3 for the X4 Pro).
+1. **The reader is recognised.** Its chip must be an Xteink one (ESP32-C3, or ESP32-S3 for the X4 Pro), and its partition table must have the OTA data and two firmware slots the firmware's own updates use. The X4, X3 and X4 Pro layouts are known by name; any other such table is used as it is, firmware going only where its own updates would put it.
 2. **The firmware is checked.** It must be a complete, undamaged firmware image for that chip, checked as the reader's bootloader would. Downloaded releases are also checked against the SHA-256 GitHub publishes.
 3. **It goes into the spare slot.** The reader has two firmware slots. The new firmware is written to the one not in use and verified there. Only then is the reader set to start from it.
 

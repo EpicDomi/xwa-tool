@@ -130,14 +130,7 @@ impl Session {
             }
         };
         let table = read(&mut flasher, layout::TABLE_AT, layout::TABLE_LEN)?;
-        let layout = layout::identify(&layout::parse_table(&table))?;
-        if layout.model.chip() != chip {
-            return Err(Error::Reader(format!(
-                "its partitions are an {}'s but its chip is an {}; nothing was written",
-                layout.model.name(),
-                chip.name()
-            )));
-        }
+        let layout = layout::identify(&layout::parse_table(&table), chip)?;
         let otadata = read(&mut flasher, layout.otadata, layout::OTADATA_LEN)?;
         let ota = Ota::parse(&otadata)?;
         let slot = layout.slots[ota.active];
