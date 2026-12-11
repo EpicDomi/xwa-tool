@@ -480,6 +480,39 @@ fn text_content(n: NodeRef<'_, Node>) -> String {
     s
 }
 
+/// The text of `n` as one line: a line break, or the edge of a block or a
+/// table cell, parts words as a space does (so "part of<br>a series" is
+/// "part of a series"), and style sheets and scripts are left out. Tidy it
+/// with [`xwa_format::content::tidy_line`].
+fn line_text(n: NodeRef<'_, Node>) -> String {
+    fn walk(n: NodeRef<'_, Node>, out: &mut String) {
+        for c in n.children() {
+            match c.value() {
+                Node::Text(t) => out.push_str(t),
+                Node::Element(e) => match e.name() {
+                    "br" => out.push(' '),
+                    "style" | "script" => {}
+                    name if is_block_tag(name)
+                        || matches!(
+                            name,
+                            "tr" | "td" | "th" | "li" | "dt" | "dd" | "caption" | "tbody"
+                        ) =>
+                    {
+                        out.push(' ');
+                        walk(c, out);
+                        out.push(' ');
+                    }
+                    _ => walk(c, out),
+                },
+                _ => {}
+            }
+        }
+    }
+    let mut out = String::new();
+    walk(n, &mut out);
+    out
+}
+
 /// Blocks in progress, with loose inline content gathered into a paragraph.
 #[derive(Default)]
 struct Flow {
@@ -1445,11 +1478,14 @@ impl Cx<'_> {
     fn sidebar(&mut self, node: NodeRef<'_, Node>) {
         struct Walk {
             title: Vec<String>,
+            /// Inside a title already taken: a title in it (the person
+            /// sidebar's, inside its outer title) is part of it.
+            in_title: bool,
             groups: Vec<SidebarGroup>,
             seen: std::collections::HashSet<(u32, Place)>,
         }
         fn line(n: NodeRef<'_, Node>) -> String {
-            xwa_format::content::tidy_line(&text_content(n)).into_owned()
+            xwa_format::content::tidy_line(&line_text(n)).into_owned()
         }
         fn walk(cx: &mut Cx<'_>, n: NodeRef<'_, Node>, w: &mut Walk) {
             for c in n.children() {
@@ -1473,9 +1509,16 @@ impl Cx<'_> {
                 .iter()
                 .any(|k| has_class(e, k));
                 if title {
-                    let t = line(c);
-                    if !t.is_empty() {
-                        w.title.push(t);
+                    if !w.in_title {
+                        let t = line(c);
+                        if !t.is_empty() {
+                            w.title.push(t);
+                        }
+                        // Its links are walked for, not its titles again.
+                        w.in_title = true;
+                        walk(cx, c, w);
+                        w.in_title = false;
+                        continue;
                     }
                 } else if has_class(e, "sidebar-heading") || has_class(e, "sidebar-list-title") {
                     w.groups.push(SidebarGroup {
@@ -1500,6 +1543,7 @@ impl Cx<'_> {
         }
         let mut w = Walk {
             title: Vec::new(),
+            in_title: false,
             groups: vec![SidebarGroup::default()],
             seen: Default::default(),
         };
@@ -2280,6 +2324,55 @@ mod tests {
             }]
         );
         assert_eq!((x.stats.sidebars, x.stats.sidebar_links), (1, 3));
+        assert!(xwa_format::content::text_problems(&x.article).is_empty());
+    }
+
+    /// Two links, so the sidebar is kept.
+    const SIDEBAR_LINKS: &str = r#"<tr><td class="sidebar-content"><ul>
+        <li><a rel="mw:WikiLink" href="Geometry">Geometry</a></li>
+        <li><a rel="mw:WikiLink" href="Frog_call">Frog<br>call</a></li></ul></td></tr>"#;
+
+    #[test]
+    fn a_person_sidebar_s_title_is_taken_once_with_its_spaces() {
+        // Wikipedia's {{Sidebar person}}, as on "Michael Caine": the person
+        // title inside the sidebar title, the pretitle's lines parted by a
+        // line break, and the name after a block.
+        let sidebar = format!(
+            r#"<table class="sidebar nomobile nowraplinks sidebar-person vcard hlist"><tbody>
+            <tr><th class="sidebar-title"><table><tbody><tr>
+            <td class="sidebar-person-title-image"><img src="./_assets_/x/caine.jpg"></td>
+            <td class="sidebar-person-title"><div><span class="tmp-color">This article is part of<br/>a series about</span></div><span class="vcard fn"><a rel="mw:WikiLink" href="Self" class="mw-selflink selflink"><span class="tmpl-colored-link">Michael Caine</span></a></span></td>
+            </tr></tbody></table></th></tr>
+            <tr><th class="sidebar-heading">Acids<br>and bases</th></tr>{SIDEBAR_LINKS}</tbody></table>"#
+        );
+        let x = run(&sidebar);
+        let [s] = x.article.sidebars.as_slice() else {
+            panic!("one sidebar: {:?}", x.article.sidebars)
+        };
+        assert_eq!(
+            s.title,
+            "This article is part of a series about Michael Caine"
+        );
+        assert_eq!(s.groups[0].heading, "Acids and bases");
+        let labels: Vec<_> = s.groups[0].links.iter().map(|l| l.label.as_str()).collect();
+        assert_eq!(labels, ["Geometry", "Frog call"]);
+    }
+
+    #[test]
+    fn a_pretitle_and_title_in_their_own_cells_keep_a_space_between() {
+        // A pretitle ending in "of" and a title starting with "a": joined,
+        // they must not read "ofa".
+        let sidebar = format!(
+            r#"<table class="sidebar"><tbody>
+            <tr><td class="sidebar-pretitle">This article is part of</td></tr>
+            <tr><th class="sidebar-title-with-pretitle">a series about<div>Chemistry</div></th></tr>
+            {SIDEBAR_LINKS}</tbody></table>"#
+        );
+        let x = run(&sidebar);
+        assert_eq!(
+            x.article.sidebars[0].title,
+            "This article is part of a series about Chemistry"
+        );
         assert!(xwa_format::content::text_problems(&x.article).is_empty());
     }
 
