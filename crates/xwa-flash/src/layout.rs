@@ -124,6 +124,45 @@ const FLASH: u64 = 16 << 20;
 /// App slots start on a 64 KB boundary (the cache maps them in 64 KB pages).
 const APP_ALIGN: u32 = 0x10000;
 
+/// The partition table of `model`'s known layout, as ESP-IDF's
+/// `gen_esp32part.py` writes it from the firmware's `partitions.csv`: an
+/// entry for each partition with its name, then an entry holding the MD5 of
+/// those before it, then blank (0xFF) to fill the table's sector.
+pub fn table(model: Model) -> Vec<u8> {
+    use md5::{Digest, Md5};
+    let (_, parts) = LAYOUTS
+        .iter()
+        .find(|(m, _)| *m == model)
+        .expect("every model has a layout");
+    let mut out = vec![0xFF; TABLE_LEN as usize];
+    for (part, e) in parts.iter().zip(out.chunks_mut(32)) {
+        let (t, s, name) = match part.kind {
+            Kind::Nvs => (1, 2, "nvs"),
+            Kind::OtaData => (1, 0, "otadata"),
+            Kind::App0 => (0, 0x10, "app0"),
+            Kind::App1 => (0, 0x11, "app1"),
+            Kind::Spiffs => (1, 0x82, "spiffs"),
+            Kind::Coredump => (1, 3, "coredump"),
+            Kind::Other(..) => unreachable!("the known layouts name every partition"),
+        };
+        e.fill(0);
+        e[..4].copy_from_slice(&[0xAA, 0x50, t, s]);
+        e[4..8].copy_from_slice(&part.offset.to_le_bytes());
+        e[8..12].copy_from_slice(&part.size.to_le_bytes());
+        e[12..12 + name.len()].copy_from_slice(name.as_bytes());
+    }
+    let n = parts.len() * 32;
+    let digest = Md5::digest(&out[..n]);
+    out[n..n + 2].copy_from_slice(&[0xEB, 0xEB]);
+    out[n + 16..n + 32].copy_from_slice(&digest);
+    out
+}
+
+/// `model`'s known layout.
+pub fn known(model: Model) -> Layout {
+    identify(&parse_table(&table(model)), model.chip()).expect("a known layout")
+}
+
 /// A reader's layout: its model, and where its OTA data and slots are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
@@ -149,11 +188,15 @@ impl Layout {
 pub fn identify(table: &[Partition], chip: Chip) -> Result<Layout> {
     if let Some((model, parts)) = LAYOUTS.iter().find(|(_, l)| table == l.as_slice()) {
         if model.chip() != chip {
-            return Err(Error::Reader(format!(
-                "its partitions are an {}'s but its chip is an {}; nothing was written",
-                model.name(),
-                chip.name()
-            )));
+            return Err(Error::Layout {
+                chip,
+                found: Some(*model),
+                why: format!(
+                    "its partitions are an {}'s but its chip is an {}, so nothing was written",
+                    model.name(),
+                    chip.name()
+                ),
+            });
         }
         return Ok(Layout {
             model: *model,
@@ -172,9 +215,11 @@ pub fn identify(table: &[Partition], chip: Chip) -> Result<Layout> {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        Error::Reader(format!(
-            "its partition table {why}, so nothing was written (found: {found})"
-        ))
+        Error::Layout {
+            chip,
+            found: None,
+            why: format!("its partition table {why}, so nothing was written (found: {found})"),
+        }
     };
     if table.is_empty() {
         return Err(refuse("could not be found"));
@@ -380,6 +425,32 @@ mod tests {
     }
 
     #[test]
+    fn each_reader_s_table_is_what_esp_idf_writes() {
+        // Made from bootloader/partitions-<reader>.csv by ESP-IDF's
+        // gen_esp32part.py (bootloader/build.sh; CI checks they are).
+        for (model, esp_idf) in [
+            (
+                Model::X4,
+                &include_bytes!("../bootloader/x4-partitions.bin")[..],
+            ),
+            (
+                Model::X3,
+                &include_bytes!("../bootloader/x3-partitions.bin")[..],
+            ),
+            (
+                Model::X4Pro,
+                &include_bytes!("../bootloader/x4pro-partitions.bin")[..],
+            ),
+        ] {
+            let ours = super::table(model);
+            assert_eq!(&ours[..esp_idf.len()], esp_idf, "{}", model.name());
+            assert!(ours[esp_idf.len()..].iter().all(|&b| b == 0xFF));
+            let layout = known(model);
+            assert_eq!((layout.model, layout.known), (model, true));
+        }
+    }
+
+    #[test]
     fn the_three_readers_are_told_apart() {
         for (model, parts) in LAYOUTS {
             let layout = identify(&parse_table(&table(parts)), model.chip()).unwrap();
@@ -392,6 +463,14 @@ mod tests {
         let x4 = table(&LAYOUTS[0].1);
         let e = identify(&parse_table(&x4), Chip::Esp32s3).unwrap_err();
         assert!(e.to_string().contains("chip is an"), "{e}");
+        assert!(matches!(
+            e,
+            Error::Layout {
+                chip: Chip::Esp32s3,
+                found: Some(Model::X4),
+                ..
+            }
+        ));
     }
 
     #[test]

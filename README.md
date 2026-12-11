@@ -310,6 +310,7 @@ xwa-tool installs the reader's firmware over USB the same way the CrossPoint web
 The bootloader (except for [dual boot](#dual-boot)), settings, books and SD card are never touched, and the previous firmware stays in the other slot. If the cable comes out halfway, the reader still starts what it had, and you can simply install again.
 
 - **Releases:** by default only the [firmware's own releases](https://github.com/EpicDomi/cpr-vcodex-wiki-x4pro/releases) can be installed. Turn on *Allow other firmware* in Settings (or pass `--any-firmware`) to install any firmware file, such as one you built yourself.
+- **Repairing:** a reader that had another model's firmware written to it (an X4 image on an X4 Pro, say) is left with that model's partition table and bootloader, and may not start at all. xwa-tool sees the mismatch and offers to repair it (`xwa-tool flash --repair`, adding `--device x4` or `--device x3` for those two, which share a chip): it lays the reader out again as it came (ESP-IDF's bootloader for its chip, its own partition table, OTA data cleared) and installs the firmware. The settings and the SD card are kept, the start of its flash is saved first (`xwa-tool/repairs/` in the data folder), and each write is verified, the bootloader last. It does what the [CrossPoint debug tools](https://crosspointreader.com/debug)' "Repair partition layout and boot region" does.
 - **Restarting:** the X4 and X3 restart by themselves. The X4 Pro can't be restarted over USB, so unplug it, plug it in again, and hold the power button until it starts.
 - **Linux:** using the reader's USB port needs permission. Add yourself to the `dialout` group (`uucp` on Arch) and log in again.
 
@@ -330,6 +331,7 @@ On the X4 and X4 Pro, xwa-tool can keep two firmwares and let you switch between
 | Noto fonts (`fonts`) and sharper diagrams (`diagrams`), kept for next time | `xwa-tool` in the cache folder: `%LOCALAPPDATA%` · `~/.cache` · `~/Library/Caches` |
 | Downloaded ZIM files | Your Downloads folder, unless you choose another |
 | Readers' own bootloaders, kept when dual boot is turned on (`bootloaders/<MAC address>.bin`) | `xwa-tool` in the data folder: `%APPDATA%` · `~/.local/share` · `~/Library/Application Support` |
+| The start of a reader's flash, kept before it is repaired (`repairs/<MAC address>-<time>.bin`) | `xwa-tool` in the data folder, as above |
 
 Deleting the cache folders is safe; they're filled again when needed.
 

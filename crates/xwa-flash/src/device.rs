@@ -165,6 +165,19 @@ pub struct DualRemoved {
     pub restarts: bool,
 }
 
+/// What repairing a reader did.
+#[derive(Debug, Clone)]
+pub struct Repaired {
+    pub model: Model,
+    /// The firmware installed with the repair.
+    pub firmware: Option<AppDesc>,
+    /// Where the start of its flash (bootloader, partition table, settings
+    /// and OTA data, 64 KB) was kept as it was before.
+    pub kept: PathBuf,
+    /// Whether the reader restarts by itself (see [`Installed::restarts`]).
+    pub restarts: bool,
+}
+
 /// Which bootloader went back on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Restored {
@@ -198,33 +211,68 @@ fn reader_error(port: &str, e: espflash::Error) -> Error {
     Error::Reader(format!("could not talk to the reader on {port}: {text}"))
 }
 
+/// Connects to the device on `port`, which restarts it into its ROM
+/// bootloader, and checks that its chip is an Xteink reader's.
+fn open(port: &Port) -> Result<(Flasher, Chip)> {
+    let serial = serialport::new(&port.name, 115_200)
+        .flow_control(serialport::FlowControl::None)
+        .open_native()
+        .map_err(|e| reader_error(&port.name, e.into()))?;
+    let connection = Connection::new(
+        serial,
+        port.info.clone(),
+        ResetAfterOperation::HardReset,
+        ResetBeforeOperation::DefaultReset,
+        115_200,
+    );
+    let flasher = Flasher::connect(connection, true, true, false, None, None)
+        .map_err(|e| reader_error(&port.name, e))?;
+    let chip = match flasher.chip() {
+        espflash::target::Chip::Esp32c3 => Chip::Esp32c3,
+        espflash::target::Chip::Esp32s3 => Chip::Esp32s3,
+        other => {
+            return Err(Error::Reader(format!(
+                "the device on {} is an {other}, not an Xteink reader",
+                port.name
+            )));
+        }
+    };
+    Ok((flasher, chip))
+}
+
+/// The chip a bootloader (or any image) at the start of `data` is for, if
+/// it starts like an ESP image.
+fn image_chip(data: &[u8]) -> Option<Option<Chip>> {
+    (data.len() >= 14 && data[0] == 0xE9)
+        .then(|| Chip::from_image_id(u16::from_le_bytes([data[12], data[13]])))
+}
+
+/// Whether a bootloader at the start of `window` is another chip's, so the
+/// reader cannot start whatever its table says.
+fn foreign_bootloader(window: &[u8], chip: Chip) -> Option<Error> {
+    match image_chip(window) {
+        Some(Some(c)) if c == chip => None,
+        Some(other) => Some(Error::Layout {
+            chip,
+            found: None,
+            why: format!(
+                "its bootloader is for {} but its chip is an {}, so nothing was written",
+                other.map_or("another chip".to_string(), |c| format!("an {}", c.name())),
+                chip.name()
+            ),
+        }),
+        // Not an image's start: nothing to say (it may be encrypted).
+        None => None,
+    }
+}
+
 impl Session {
     /// Connects to the reader on `port`, which restarts it into its
-    /// bootloader, and reads what is on it. Nothing is written.
+    /// bootloader, and reads what is on it. Nothing is written. A reader
+    /// whose partition table or bootloader does not suit its chip gives
+    /// [`Error::Layout`]; [`repair`] lays it out again.
     pub fn connect(port: &Port) -> Result<Session> {
-        let serial = serialport::new(&port.name, 115_200)
-            .flow_control(serialport::FlowControl::None)
-            .open_native()
-            .map_err(|e| reader_error(&port.name, e.into()))?;
-        let connection = Connection::new(
-            serial,
-            port.info.clone(),
-            ResetAfterOperation::HardReset,
-            ResetBeforeOperation::DefaultReset,
-            115_200,
-        );
-        let mut flasher = Flasher::connect(connection, true, true, false, None, None)
-            .map_err(|e| reader_error(&port.name, e))?;
-        let chip = match flasher.chip() {
-            espflash::target::Chip::Esp32c3 => Chip::Esp32c3,
-            espflash::target::Chip::Esp32s3 => Chip::Esp32s3,
-            other => {
-                return Err(Error::Reader(format!(
-                    "the device on {} is an {other}, not an Xteink reader",
-                    port.name
-                )));
-            }
-        };
+        let (mut flasher, chip) = open(port)?;
         let table = read(&mut flasher, layout::TABLE_AT, layout::TABLE_LEN)?;
         let layout = layout::identify(&layout::parse_table(&table), chip)?;
         let otadata = read(&mut flasher, layout.otadata, layout::OTADATA_LEN)?;
@@ -238,6 +286,9 @@ impl Session {
             };
         }
         let window = read(&mut flasher, 0, dualboot::WINDOW)?;
+        if let Some(e) = foreign_bootloader(&window, chip) {
+            return Err(e);
+        }
         let chip = flasher.chip();
         let mac = chip.mac_address(flasher.connection()).ok();
         Ok(Session {
@@ -301,10 +352,9 @@ impl Session {
         progress: &mut dyn FnMut(Step),
     ) -> Result<()> {
         let slots = self.reader.layout.slots;
-        let mut parts = Vec::new();
-        let mut segments = Vec::new();
-        for w in plan {
-            let (addr, data, part) = match w {
+        let writes = plan
+            .iter()
+            .map(|w| match w {
                 Write::Firmware(i) => {
                     let mut app = firmware[*i]
                         .expect("the plan writes only firmware given")
@@ -319,28 +369,9 @@ impl Session {
                     dualboot::window(bootloader.expect("the plan writes a bootloader given")),
                     Some(Part::Bootloader),
                 ),
-            };
-            if let Some(part) = part {
-                parts.push((addr, part));
-            }
-            segments.push(Segment {
-                addr,
-                data: Cow::Owned(data),
-            });
-        }
-        let mut report = Report {
-            parts,
-            part: None,
-            total: 1,
-            progress,
-        };
-        // Each segment is verified (its MD5 read back) before the next is
-        // written, and writing stops at the first that does not check out.
-        self.flasher
-            .write_bins_to_flash(&segments, &mut report)
-            .map_err(|e| Error::Reader(format!("writing failed: {e}")))?;
-        (report.progress)(Step::Restarting);
-        Ok(())
+            })
+            .collect();
+        write_all(&mut self.flasher, writes, progress)
     }
 
     /// Writes `firmware` into the slot not in use, verifies it, and sets
@@ -524,15 +555,7 @@ impl Session {
                 (data.to_vec(), Restored::File)
             }
             (None, Some((path, data))) => (data, Restored::Own(path)),
-            (None, None) => match dualboot::plain(model) {
-                Some(plain) => (plain.to_vec(), Restored::Plain),
-                None => {
-                    return Err(Error::Reader(format!(
-                        "there is no bootloader to put back on the {}",
-                        model.name()
-                    )));
-                }
-            },
+            (None, None) => (dualboot::plain(model).to_vec(), Restored::Plain),
         };
         let plan = dualboot::plan_remove(&reader.ota, &reader.otadata, reader.layout.otadata, keep);
         self.write(&plan, &[None, None], Some(&data), progress)?;
@@ -547,6 +570,38 @@ impl Session {
 
 fn choose_slot(reader: &Reader) -> Error {
     Error::ChooseSlot([reader.slots[0].label(), reader.slots[1].label()])
+}
+
+/// Writes each `(address, data, part)` in turn, each verified (its MD5 read
+/// back) before the next is written; writing stops at the first that does
+/// not check out. `part` names what progress is reported for.
+fn write_all(
+    flasher: &mut Flasher,
+    writes: Vec<(u32, Vec<u8>, Option<Part>)>,
+    progress: &mut dyn FnMut(Step),
+) -> Result<()> {
+    let mut parts = Vec::new();
+    let mut segments = Vec::new();
+    for (addr, data, part) in writes {
+        if let Some(part) = part {
+            parts.push((addr, part));
+        }
+        segments.push(Segment {
+            addr,
+            data: Cow::Owned(data),
+        });
+    }
+    let mut report = Report {
+        parts,
+        part: None,
+        total: 1,
+        progress,
+    };
+    flasher
+        .write_bins_to_flash(&segments, &mut report)
+        .map_err(|e| Error::Reader(format!("writing failed: {e}")))?;
+    (report.progress)(Step::Restarting);
+    Ok(())
 }
 
 /// A bootloader's room in the flash without the blank (0xFF) after it.
@@ -796,4 +851,218 @@ pub fn remove_dual(
         },
         |session, (), progress| session.remove_dual(keep, bootloader, progress),
     )
+}
+
+/// The start of the flash that repairing rewrites (bootloader, partition
+/// table, OTA data) and the settings among them: what is kept on this
+/// computer first.
+const BOOT_REGION: u32 = 0x10000;
+
+/// Where the start of a reader's flash is kept before it is repaired:
+/// `xwa-tool/repairs/<MAC address>-<seconds since 1970>.bin` in the user's
+/// data folder.
+fn repair_backup(mac: Option<&str>) -> Option<PathBuf> {
+    let name: String = mac
+        .unwrap_or("reader")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(
+        dirs::data_dir()?
+            .join("xwa-tool")
+            .join("repairs")
+            .join(format!("{name}-{secs}.bin")),
+    )
+}
+
+/// Lays the reader on `port` out as a `model` again, as it came, and
+/// installs firmware from `source` (for when another model's firmware, with
+/// its partition table, was written to it): ESP-IDF's bootloader for its
+/// chip, `model`'s partition table, and OTA data erased, so the firmware,
+/// written into the first slot, is what starts. The settings (NVS) are
+/// left as they are, and so is everything after the first slot's start.
+///
+/// The reader's chip must be `model`'s (`None` takes the model from the
+/// chip, which only the X4 Pro's tells), and the firmware is downloaded and
+/// checked before anything is written. The first 64 KB of the flash is
+/// kept on this computer first ([`Repaired::kept`]). The firmware goes
+/// first and the bootloader last, each write verified before the next, and
+/// the ROM's download mode can always write them again. A reader that is
+/// already laid out as `model` with a bootloader for its chip is refused:
+/// there is nothing to repair.
+pub fn repair(
+    port: &Port,
+    model: Option<Model>,
+    source: &Source,
+    progress: &mut dyn FnMut(Stage) -> bool,
+) -> Result<Repaired> {
+    if !progress(Stage::Connecting) {
+        return Err(Error::Cancelled);
+    }
+    let (mut flasher, chip) = open(port)?;
+    let model = match (model, Model::with_chip(chip)) {
+        (Some(model), _) => model,
+        (None, [one]) => *one,
+        (None, _) => {
+            let _ = flasher.connection().reset();
+            return Err(Error::Reader(format!(
+                "the reader has an {}, so it is an X4 or an X3: say which",
+                chip.name()
+            )));
+        }
+    };
+    let layout = layout::known(model);
+    let prepared = (|| {
+        if chip != model.chip() {
+            return Err(Error::Reader(format!(
+                "the reader has an {}, and the {} an {}; nothing was written",
+                chip.name(),
+                model.name(),
+                model.chip().name()
+            )));
+        }
+        let region = read(&mut flasher, 0, BOOT_REGION)?;
+        let table =
+            layout::parse_table(&region[layout::TABLE_AT as usize..][..layout::TABLE_LEN as usize]);
+        let laid_out = layout::identify(&table, chip).is_ok_and(|l| l.known && l.model == model);
+        if laid_out && foreign_bootloader(&region, chip).is_none() {
+            return Err(Error::Reader(format!(
+                "it is laid out as an {} already, with a bootloader for its chip; there is \
+                 nothing to repair",
+                model.name()
+            )));
+        }
+        let firmware = fetch(source, model, 0, progress)?.into_owned();
+        let info = image::check(&firmware)?;
+        if info.chip != chip {
+            return Err(Error::Image(format!(
+                "it is for an {}, and the {} has an {}",
+                info.chip.name(),
+                model.name(),
+                chip.name()
+            )));
+        }
+        if firmware.len() as u64 > layout.slots[0].size as u64 {
+            return Err(Error::Image(format!(
+                "it is {} bytes and the {}'s firmware slots hold {}",
+                firmware.len(),
+                model.name(),
+                layout.slots[0].size
+            )));
+        }
+        Ok((region, firmware, info))
+    })();
+    let leave = |mut flasher: Flasher| {
+        let _ = flasher.connection().reset();
+    };
+    let (region, mut firmware, info) = match prepared {
+        Ok(p) => p,
+        Err(e) => {
+            leave(flasher);
+            return Err(e);
+        }
+    };
+    if !progress(Stage::Writing(Part::Firmware(0), 0.0)) {
+        leave(flasher);
+        return Err(Error::Cancelled);
+    }
+    let mac = flasher.chip().mac_address(flasher.connection()).ok();
+    let Some(kept) = repair_backup(mac.as_deref()) else {
+        leave(flasher);
+        return Err(Error::Reader(
+            "there is nowhere on this computer to keep the start of the reader's flash, so \
+             nothing was written"
+                .into(),
+        ));
+    };
+    let keep = || -> std::io::Result<()> {
+        std::fs::create_dir_all(kept.parent().expect("a file in a folder"))?;
+        std::fs::write(&kept, &region)
+    };
+    if let Err(e) = keep() {
+        leave(flasher);
+        return Err(Error::Reader(format!(
+            "could not keep the start of the reader's flash in {} ({e}), so nothing was \
+             written",
+            kept.display()
+        )));
+    }
+    // Flash is written in words.
+    firmware.resize(firmware.len().next_multiple_of(4), 0xFF);
+    let writes = vec![
+        (layout.slots[0].offset, firmware, Some(Part::Firmware(0))),
+        // Blank OTA data starts the first slot.
+        (
+            layout.otadata,
+            vec![0xFF; layout::OTADATA_LEN as usize],
+            None,
+        ),
+        (layout::TABLE_AT, layout::table(model), None),
+        (
+            0,
+            dualboot::window(dualboot::plain(model)),
+            Some(Part::Bootloader),
+        ),
+    ];
+    write_all(&mut flasher, writes, &mut |step| {
+        progress(Stage::from(step));
+    })?;
+    Ok(Repaired {
+        model,
+        firmware: info.app,
+        kept,
+        restarts: model != Model::X4Pro,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bootloader_for_another_chip_is_a_layout_to_repair() {
+        // The plain bootloaders are each built for their reader's chip.
+        let c3 = dualboot::plain(Model::X4);
+        let s3 = dualboot::plain(Model::X4Pro);
+        assert!(foreign_bootloader(c3, Chip::Esp32c3).is_none());
+        assert!(foreign_bootloader(s3, Chip::Esp32s3).is_none());
+        // An X4's on an X4 Pro, as a full X4 image written to it leaves.
+        let e = foreign_bootloader(c3, Chip::Esp32s3).expect("another chip's");
+        assert!(matches!(
+            e,
+            Error::Layout {
+                chip: Chip::Esp32s3,
+                ..
+            }
+        ));
+        assert!(e.to_string().contains("for an ESP32-C3"), "{e}");
+        // Something that isn't an image's start is left be.
+        assert!(foreign_bootloader(&[0xFF; 64], Chip::Esp32s3).is_none());
+        let mut odd = s3.to_vec();
+        odd[12] = 0x42;
+        assert!(
+            foreign_bootloader(&odd, Chip::Esp32s3)
+                .unwrap()
+                .to_string()
+                .contains("another chip")
+        );
+    }
+
+    #[test]
+    fn the_start_of_the_flash_is_kept_by_mac_address_and_time() {
+        let Some(path) = repair_backup(Some("A0:B1:C2:D3:E4:F5")) else {
+            return; // No data folder here.
+        };
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("a0b1c2d3e4f5-") && name.ends_with(".bin"),
+            "{name}"
+        );
+        assert!(path.parent().unwrap().ends_with("xwa-tool/repairs"));
+    }
 }

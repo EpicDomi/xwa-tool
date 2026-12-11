@@ -92,6 +92,13 @@ pub enum Popup {
     InstallFirmware,
     /// The reader has dual boot: which slot the firmware goes into.
     ChooseSlot,
+    /// The reader's partition table or bootloader does not suit its chip
+    /// (another model's firmware was written to it): repairing it, and as
+    /// which model. `found` is the model whose layout it has, if known.
+    Repair {
+        chip: xwa_flash::Chip,
+        found: Option<xwa_flash::Model>,
+    },
     /// Turning dual boot on, once confirmed.
     InstallDual,
     /// Taking dual boot off: which firmware stays.
@@ -317,6 +324,11 @@ pub enum Outcome {
     /// The reader has dual boot: the firmware must go into a slot chosen;
     /// what each holds.
     ChooseSlot([String; 2]),
+    /// The reader must be repaired first ([`xwa_flash::Error::Layout`]).
+    Repair {
+        chip: xwa_flash::Chip,
+        found: Option<xwa_flash::Model>,
+    },
     /// What is on the reader, looked at on this port.
     Looked(String, Box<xwa_flash::device::Reader>),
 }
@@ -665,6 +677,8 @@ pub enum Message {
     InstallFirmware,
     /// Install into this slot of a reader with dual boot.
     InstallInto(usize),
+    /// Repair the reader as this model, then install the firmware.
+    Repair(xwa_flash::Model),
     Installing(Event<Outcome>),
     // Dual boot.
     /// Look at what is on the reader.
@@ -1892,6 +1906,10 @@ impl App {
                 self.popup = None;
                 return self.start_install(Some(slot));
             }
+            Message::Repair(model) => {
+                self.popup = None;
+                return self.start_repair(model);
+            }
             Message::Installing(Event::Progress(p)) => self.install.progress(p),
             Message::Installing(Event::Done(result)) => {
                 let looking = std::mem::take(&mut self.dual.reading);
@@ -1900,6 +1918,11 @@ impl App {
                     Ok(Outcome::ChooseSlot(labels)) => {
                         self.slot_labels = labels;
                         self.popup = Some(Popup::ChooseSlot);
+                        self.popup_focus = 0;
+                        Job::Idle
+                    }
+                    Ok(Outcome::Repair { chip, found }) => {
+                        self.popup = Some(Popup::Repair { chip, found });
                         self.popup_focus = 0;
                         Job::Idle
                     }
@@ -2587,11 +2610,13 @@ impl App {
         }
     }
 
-    fn start_install(&mut self, slot: Option<usize>) -> Task<Message> {
-        use xwa_flash::device::{self, Source};
+    /// The reader to install on and the firmware chosen for it, if both
+    /// are there (a file that can't be read says so).
+    fn install_source(&mut self) -> Option<(xwa_flash::device::Port, xwa_flash::device::Source)> {
+        use xwa_flash::device::Source;
         use xwa_flash::release::PROJECTS;
         if !self.can_install() {
-            return Task::none();
+            return None;
         }
         let port = self.readers[0].clone();
         let source = match &self.firmware_choice {
@@ -2600,13 +2625,27 @@ impl App {
                 Err(e) => {
                     self.install =
                         Job::Finished(Err(format!("{}: {e}", crate::screens::file_name(path))));
-                    return Task::none();
+                    return None;
                 }
             },
-            _ => match self.chosen_release() {
-                Some(r) => Source::Release(&PROJECTS[0], r.clone()),
-                None => return Task::none(),
-            },
+            _ => Source::Release(&PROJECTS[0], self.chosen_release()?.clone()),
+        };
+        Some((port, source))
+    }
+
+    /// The firmware installed, in words.
+    fn installed_name(tag: &Option<String>, app: &Option<xwa_flash::image::AppDesc>) -> String {
+        match (tag, app) {
+            (Some(t), _) => format!("Firmware {t}"),
+            (None, Some(app)) => app.label(),
+            (None, None) => "the firmware".into(),
+        }
+    }
+
+    fn start_install(&mut self, slot: Option<usize>) -> Task<Message> {
+        use xwa_flash::device;
+        let Some((port, source)) = self.install_source() else {
+            return Task::none();
         };
         let tag = self.chosen_release().map(|r| r.tag.clone());
         self.firmware_job(false, move |progress| {
@@ -2614,13 +2653,12 @@ impl App {
                 Err(xwa_flash::Error::ChooseSlot(labels)) => {
                     return Ok(Outcome::ChooseSlot(labels));
                 }
+                Err(xwa_flash::Error::Layout { chip, found, .. }) => {
+                    return Ok(Outcome::Repair { chip, found });
+                }
                 other => other?,
             };
-            let what = match (&tag, &done.firmware) {
-                (Some(t), _) => format!("Firmware {t}"),
-                (None, Some(app)) => app.label(),
-                (None, None) => "the firmware".into(),
-            };
+            let what = Self::installed_name(&tag, &done.firmware);
             let mut said = format!("{what} is installed on the {}.", done.model.name());
             if done.dual {
                 said = format!(
@@ -2631,6 +2669,31 @@ impl App {
                     xwa_flash::dualboot::button(done.model)
                 );
             }
+            if done.restarts {
+                said += " It is restarting.";
+            } else {
+                said += UNPLUG;
+            }
+            Ok(Outcome::Said(said))
+        })
+    }
+
+    /// Repairs the reader as `model` and installs the firmware chosen
+    /// ([`xwa_flash::device::repair`]).
+    fn start_repair(&mut self, model: xwa_flash::Model) -> Task<Message> {
+        let Some((port, source)) = self.install_source() else {
+            return Task::none();
+        };
+        let tag = self.chosen_release().map(|r| r.tag.clone());
+        self.firmware_job(false, move |progress| {
+            let done = xwa_flash::device::repair(&port, Some(model), &source, progress)?;
+            let mut said = format!(
+                "The {} is repaired: its memory is laid out as it came, and {} is installed. \
+                 The start of its memory as it was is kept in {}.",
+                done.model.name(),
+                Self::installed_name(&tag, &done.firmware),
+                done.kept.display()
+            );
             if done.restarts {
                 said += " It is restarting.";
             } else {

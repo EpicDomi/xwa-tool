@@ -1377,6 +1377,19 @@ fn screens() {
         ));
         snap(&a, &dir, &format!("{tag}-firmware-done"));
         a.install = Job::Idle;
+        // Another model's firmware was written to it.
+        let (chip, found) = match model {
+            Model::X4Pro => (xwa_flash::Chip::Esp32s3, xwa_flash::Model::X4),
+            _ => (xwa_flash::Chip::Esp32c3, xwa_flash::Model::X4Pro),
+        };
+        let _ = a.update(Message::Installing(Event::Done(Ok(
+            crate::app::Outcome::Repair {
+                chip,
+                found: Some(found),
+            },
+        ))));
+        snap(&a, &dir, &format!("{tag}-firmware-repair"));
+        let _ = a.update(Message::ClosePopup);
         if matches!(model, Model::X4 | Model::X4Pro) {
             let _ = a.update(Message::Installing(Event::Done(Ok(
                 crate::app::Outcome::ChooseSlot([
@@ -1834,6 +1847,46 @@ fn a_reader_with_dual_boot_asks_which_slot_to_install_into() {
             .contains("CrossPoint 2.0.1")
     );
     assert!(matches!(rows[2].on_press, Some(Message::ClosePopup)));
+}
+
+#[test]
+fn a_reader_laid_out_for_another_model_is_offered_a_repair() {
+    use crate::app::Outcome;
+    use xwa_flash::{Chip, Model as Reader};
+    let mut app = app(Model::X4Pro);
+    let _ = app.update(Message::Open(Screen::Firmware));
+    let titles = |app: &App, p: Popup| {
+        app.popup_rows(p)
+            .into_iter()
+            .map(|r| r.title)
+            .collect::<Vec<_>>()
+    };
+    // An X4 Pro with an X4's partitions: one way to repair it.
+    let (job, _) = Job::start();
+    app.install = job;
+    let _ = app.update(Message::Installing(Event::Done(Ok(Outcome::Repair {
+        chip: Chip::Esp32s3,
+        found: Some(Reader::X4),
+    }))));
+    assert!(!app.install.running());
+    let popup = app.popup.unwrap();
+    assert_eq!(titles(&app, popup), ["Repair and install", "Cancel"]);
+    assert!(matches!(
+        app.popup_rows(popup)[0].on_press,
+        Some(Message::Repair(Reader::X4Pro))
+    ));
+    // An ESP32-C3 is an X4 or an X3, which only its owner can say.
+    let popup = Popup::Repair {
+        chip: Chip::Esp32c3,
+        found: None,
+    };
+    assert_eq!(
+        titles(&app, popup),
+        ["Repair as an Xteink X4", "Repair as an Xteink X3", "Cancel"]
+    );
+    // No reader connected: nothing is started.
+    let _ = app.update(Message::Repair(Reader::X4Pro));
+    assert!(!app.install.running());
 }
 
 #[test]
