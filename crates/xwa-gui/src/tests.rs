@@ -1581,12 +1581,9 @@ fn firmware_comes_from_the_releases_unless_other_firmware_is_allowed() {
         release("1.5.0.40", false),
     ])));
     let rows = |app: &App| app.page().rows;
-    let firmware = |app: &App| {
-        rows(app)
-            .into_iter()
-            .find(|r| r.title == "Firmware")
-            .unwrap()
-    };
+    let row = |app: &App, title: &str| rows(app).into_iter().find(|r| r.title == title).unwrap();
+    let firmware = |app: &App| row(app, "Release");
+    let file = |app: &App| row(app, "A file on this computer");
     // The latest that is not a pre-release.
     assert_eq!(app.chosen_release().unwrap().tag, "1.5.0.40");
     assert!(firmware(&app).subtitle.unwrap().contains("1.5.0.40"));
@@ -1597,7 +1594,8 @@ fn firmware_comes_from_the_releases_unless_other_firmware_is_allowed() {
         .find(|r| r.title == "Install")
         .unwrap();
     assert!(install.on_press.is_none());
-    // The list offers the releases, and a file only once allowed.
+    // The list offers the releases; a file has its own row, which can be
+    // chosen only once other firmware is allowed.
     let _ = app.update(Message::Choose(Choice::Firmware));
     let titles = |app: &App| {
         app.popup_rows(app.popup.unwrap())
@@ -1610,6 +1608,13 @@ fn firmware_comes_from_the_releases_unless_other_firmware_is_allowed() {
     assert_eq!(app.chosen_release().unwrap().tag, "1.6.0.1");
     assert!(firmware(&app).subtitle.unwrap().contains("pre-release"));
     // A file cannot be chosen while other firmware is not allowed.
+    assert!(file(&app).on_press.is_none());
+    assert!(
+        file(&app)
+            .subtitle
+            .unwrap()
+            .contains("Allow other firmware")
+    );
     let _ = app.update(Message::FirmwareFileChosen(Some(PathBuf::from(
         "/x/fw.bin",
     ))));
@@ -1619,16 +1624,22 @@ fn firmware_comes_from_the_releases_unless_other_firmware_is_allowed() {
     );
     let _ = app.update(Message::ToggleAnyFirmware);
     assert!(app.prefs.any_firmware);
-    let _ = app.update(Message::Choose(Choice::Firmware));
+    assert!(matches!(
+        file(&app).on_press,
+        Some(Message::ChooseFirmwareFile)
+    ));
     assert_eq!(
-        titles(&app).last().map(String::as_str),
-        Some("A file on this computer")
+        file(&app).subtitle.as_deref(),
+        Some("Any firmware for this reader")
     );
-    let _ = app.update(Message::ClosePopup);
     let _ = app.update(Message::FirmwareFileChosen(Some(PathBuf::from(
         "/x/fw.bin",
     ))));
-    assert_eq!(firmware(&app).subtitle.as_deref(), Some("fw.bin"));
+    assert_eq!(file(&app).subtitle.as_deref(), Some("fw.bin"));
+    assert_eq!(
+        firmware(&app).subtitle.as_deref(),
+        Some("Choose one to install instead of the file")
+    );
     // Turning it off again goes back to the releases.
     let _ = app.update(Message::ToggleAnyFirmware);
     assert_eq!(app.firmware_choice, FirmwareChoice::Latest);
