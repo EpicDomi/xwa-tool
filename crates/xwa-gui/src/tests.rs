@@ -495,6 +495,23 @@ fn watching_a_download_finish_goes_on_to_converting_it() {
 }
 
 #[test]
+fn a_stopped_conversion_offers_trying_again_first() {
+    let mut app = app(Model::X4Pro);
+    app.zim = Some(PathBuf::from("wikipedia_en_chemistry_maxi_2026-10.zim"));
+    let _ = app.update(Message::Open(Screen::Convert));
+    let _ = app.update(Message::Conversion(Event::Done(Err("cancelled".into()))));
+    assert!(matches!(&app.conversion, Job::Finished(Err(e)) if e == crate::app::STOPPED));
+    assert_eq!(
+        titles(&app),
+        ["Try again", "Change settings", "Convert another file"]
+    );
+    // Changing settings goes back to them, with Convert at the end.
+    let _ = app.update(Message::ConvertAgain);
+    assert_eq!(titles(&app).first().map(String::as_str), Some("File"));
+    assert_eq!(titles(&app).last().map(String::as_str), Some("Convert"));
+}
+
+#[test]
 fn a_stopped_download_can_be_tried_again() {
     let mut app = app(Model::X4Pro);
     with_library(&mut app);
@@ -1290,6 +1307,9 @@ fn screens() {
             a.archive = Some(zim.with_extension("xwa"));
             let _ = a.update(Message::Open(Screen::Convert));
             snap(&a, &dir, &format!("{tag}-converted"));
+            a.conversion = Job::Finished(Err(crate::app::STOPPED.into()));
+            a.focus = 0;
+            snap(&a, &dir, &format!("{tag}-convert-stopped"));
         }
 
         let mut a = app(model);
