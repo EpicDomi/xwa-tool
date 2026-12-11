@@ -1,0 +1,8 @@
+# The Xteink X4 Pro: an ESP32-S3 with 16 MB of flash (and 8 MB of octal
+# PSRAM, which the bootloader leaves alone), read in DIO at 80 MHz as its
+# firmware is built to be (Arduino's dio_opi).
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../partitions-x4pro.csv"

@@ -205,6 +205,9 @@ pub fn extract(
             *place = Place::Section(sections.get(&hash).copied().unwrap_or(0));
         }
     });
+    // Pages with hundreds of unclosed tags nest deeper than the format
+    // allows.
+    xwa_format::content::fit_nesting(&mut article);
     Extracted {
         article,
         flags: cx.flags,

@@ -57,6 +57,132 @@ impl Release {
     }
 }
 
+/// A firmware project whose GitHub releases can be installed.
+#[derive(Debug, Clone, Copy)]
+pub struct Project {
+    /// Its short name, for the command line: `crosspoint`.
+    pub id: &'static str,
+    pub name: &'static str,
+    /// "owner/name" on GitHub.
+    pub repo: &'static str,
+    /// Whether it reads XWA archives.
+    pub reads_xwa: bool,
+    /// Picks the firmware file for a model from a release's assets.
+    firmware: fn(&Release, Model) -> Option<&Asset>,
+}
+
+/// The asset named exactly `name`.
+fn named<'a>(r: &'a Release, name: &str) -> Option<&'a Asset> {
+    r.assets.iter().find(|a| a.name == name)
+}
+
+/// The asset whose name starts with `prefix` and ends with `suffix`.
+fn shaped<'a>(r: &'a Release, prefix: &str, suffix: &str) -> Option<&'a Asset> {
+    r.assets
+        .iter()
+        .find(|a| a.name.starts_with(prefix) && a.name.ends_with(suffix))
+}
+
+/// The firmware projects for Xteink readers with releases on GitHub: this
+/// app's own first, then those the X4 Dualbooter (lowio.xyz) lists, at
+/// their sources. Each names its files its own way; only the app image is
+/// taken (never a whole-flash image, which would overwrite the bootloader).
+pub const PROJECTS: &[Project] = &[
+    Project {
+        id: "cpr-vcodex",
+        name: "CPR-vCodex",
+        repo: FIRMWARE_REPO,
+        reads_xwa: true,
+        firmware: |r, m| r.firmware_for(m),
+    },
+    Project {
+        id: "crosspoint",
+        name: "CrossPoint",
+        repo: "crosspoint-reader/crosspoint-reader",
+        reads_xwa: false,
+        // crosspoint-<version>-<device>.bin
+        firmware: |r, m| match m {
+            Model::X4 | Model::X3 => shaped(r, "crosspoint-", "-x3-x4.bin"),
+            Model::X4Pro => shaped(r, "crosspoint-", "-x4pro.bin"),
+        },
+    },
+    Project {
+        id: "crossink",
+        name: "CrossInk",
+        repo: "uxjulia/CrossInk",
+        reads_xwa: false,
+        // firmware-<device>-v<version>.bin
+        firmware: |r, m| match m {
+            Model::X4 | Model::X3 => shaped(r, "firmware-x3-x4-v", ".bin"),
+            Model::X4Pro => shaped(r, "firmware-x4-pro-v", ".bin"),
+        },
+    },
+    Project {
+        id: "papyrix",
+        name: "Papyrix",
+        repo: "bigbag/papyrix-reader",
+        reads_xwa: false,
+        firmware: |r, m| match m {
+            Model::X4 | Model::X3 => named(r, "papyrix-xteink-c3.bin"),
+            Model::X4Pro => None,
+        },
+    },
+    Project {
+        id: "witchhunt",
+        name: "WitchHunt Reader",
+        repo: "jpirnay/witchhunt-reader",
+        reads_xwa: false,
+        // firmware.bin for the X3 and X4, firmware-<board>.bin for others.
+        firmware: |r, m| match m {
+            Model::X4 | Model::X3 => named(r, "firmware.bin"),
+            Model::X4Pro => named(r, "firmware-x4pro.bin"),
+        },
+    },
+    Project {
+        id: "inx",
+        name: "inx",
+        repo: "obijuankenobiii/inx",
+        reads_xwa: false,
+        firmware: |r, m| match m {
+            Model::X4 => named(r, "firmware.bin"),
+            Model::X3 | Model::X4Pro => None,
+        },
+    },
+];
+
+impl PartialEq for Project {
+    fn eq(&self, other: &Project) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for Project {}
+
+impl Project {
+    pub fn find(id: &str) -> Option<&'static Project> {
+        PROJECTS.iter().find(|p| p.id.eq_ignore_ascii_case(id))
+    }
+
+    /// Its firmware file for `model` in `release`.
+    pub fn firmware<'a>(&self, release: &'a Release, model: Model) -> Option<&'a Asset> {
+        (self.firmware)(release, model)
+    }
+
+    /// Its latest releases, newest first.
+    pub fn releases(&self) -> Result<Vec<Release>> {
+        releases(self.repo)
+    }
+}
+
+/// The release to install unless one is chosen: the latest that is not a
+/// pre-release, else the latest.
+pub fn latest(releases: &[Release]) -> Option<&Release> {
+    releases
+        .iter()
+        .find(|r| !r.prerelease)
+        .or_else(|| releases.first())
+}
+
 fn agent() -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
@@ -208,5 +334,75 @@ mod tests {
         // An older release without X4 Pro firmware has none for it.
         assert!(r[1].firmware_for(Model::X4Pro).is_none());
         assert!(r[1].firmware_for(Model::X4).is_some());
+    }
+
+    fn release(names: &[&str]) -> Release {
+        Release {
+            tag: "v1".into(),
+            name: String::new(),
+            published: String::new(),
+            prerelease: false,
+            assets: names
+                .iter()
+                .map(|n| Asset {
+                    name: n.to_string(),
+                    url: String::new(),
+                    size: 0,
+                    sha256: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn each_project_s_firmware_file_is_found() {
+        let pick = |id: &str, names: &[&str], m: Model| {
+            let r = release(names);
+            Project::find(id)
+                .unwrap()
+                .firmware(&r, m)
+                .map(|a| a.name.clone())
+        };
+        let crosspoint = [
+            "crosspoint-2.0.1-x3-x4.bin",
+            "crosspoint-2.0.1-x4pro.bin",
+            "crosspoint-2.0.1-x4c.bin",
+            "LICENSE",
+        ];
+        assert_eq!(
+            pick("crosspoint", &crosspoint, Model::X4).as_deref(),
+            Some("crosspoint-2.0.1-x3-x4.bin")
+        );
+        assert_eq!(
+            pick("CrossPoint", &crosspoint, Model::X4Pro).as_deref(),
+            Some("crosspoint-2.0.1-x4pro.bin")
+        );
+        let crossink = ["firmware-x3-x4-v2.0.0.bin", "firmware-x4-pro-v2.0.0.bin"];
+        assert_eq!(
+            pick("crossink", &crossink, Model::X4).as_deref(),
+            Some("firmware-x3-x4-v2.0.0.bin")
+        );
+        // A whole-flash image is never taken for the firmware.
+        let witchhunt = [
+            "full-install-x3x4.bin",
+            "firmware.bin",
+            "firmware-x4pro.bin",
+        ];
+        assert_eq!(
+            pick("witchhunt", &witchhunt, Model::X4).as_deref(),
+            Some("firmware.bin")
+        );
+        let inx = ["bootloader.bin", "firmware.bin", "partitions.bin"];
+        assert_eq!(
+            pick("inx", &inx, Model::X4).as_deref(),
+            Some("firmware.bin")
+        );
+        assert_eq!(pick("inx", &inx, Model::X4Pro), None);
+        assert_eq!(
+            pick("papyrix", &["papyrix-xteink-c3.bin"], Model::X4).as_deref(),
+            Some("papyrix-xteink-c3.bin")
+        );
+        assert!(Project::find("nothing").is_none());
+        assert!(PROJECTS[0].reads_xwa && PROJECTS[0].repo == FIRMWARE_REPO);
     }
 }

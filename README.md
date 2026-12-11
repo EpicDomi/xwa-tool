@@ -247,6 +247,12 @@ xwa-tool copy wiki.xwa --to /media/me/SDCARD               # into /media/me/SDCA
 xwa-tool flash --list                                      # firmware releases, and readers connected
 xwa-tool flash                                             # the latest release, onto the reader on USB
 xwa-tool flash --file firmware.bin --any-firmware          # any firmware file
+
+# Dual boot (X4, X4 Pro): two firmwares, a button held at power-on switches between them
+xwa-tool dual-boot install --first keep --second crosspoint  # keep slot 1, CrossPoint's latest in slot 2
+xwa-tool dual-boot status                                  # what is in each slot
+xwa-tool flash --slot 2 --project crosspoint --any-firmware  # update one of them
+xwa-tool dual-boot remove --keep 1                         # back to one firmware
 ```
 
 <details>
@@ -301,11 +307,20 @@ xwa-tool installs the reader's firmware over USB the same way the CrossPoint web
 2. **The firmware is checked.** It must be a complete, undamaged firmware image for that chip, checked as the reader's bootloader would. Downloaded releases are also checked against the SHA-256 GitHub publishes.
 3. **It goes into the spare slot.** The reader has two firmware slots. The new firmware is written to the one not in use and verified there. Only then is the reader set to start from it.
 
-The bootloader, settings, books and SD card are never touched, and the previous firmware stays in the other slot. If the cable comes out halfway, the reader still starts what it had, and you can simply install again.
+The bootloader (except for [dual boot](#dual-boot)), settings, books and SD card are never touched, and the previous firmware stays in the other slot. If the cable comes out halfway, the reader still starts what it had, and you can simply install again.
 
 - **Releases:** by default only the [firmware's own releases](https://github.com/EpicDomi/cpr-vcodex-wiki-x4pro/releases) can be installed. Turn on *Allow other firmware* in Settings (or pass `--any-firmware`) to install any firmware file, such as one you built yourself.
 - **Restarting:** the X4 and X3 restart by themselves. The X4 Pro can't be restarted over USB, so unplug it, plug it in again, and hold the power button until it starts.
 - **Linux:** using the reader's USB port needs permission. Add yourself to the `dialout` group (`uucp` on Arch) and log in again.
+
+### Dual boot
+
+On the X4 and X4 Pro, xwa-tool can keep two firmwares and let you switch between them at power-on, much as the [X4 Dualbooter](https://lowio.xyz/tools/dualboot-x4/) does for the X4. Holding a button as the reader starts (any face button on the X4, the right button on the X4 Pro) switches to the other firmware, which then starts each time until you switch back, sleep and restarts included. Open **Firmware → Dual boot** (or use `xwa-tool dual-boot`), choose what goes in each slot (keep what's there, the latest release of CPR-vCodex, CrossPoint, CrossInk, Papyrix, WitchHunt Reader or inx, or a firmware file such as TRMNL's) and turn it on.
+
+- **The bootloader is xwa-tool's own**, built from source in [`crates/xwa-flash/bootloader`](crates/xwa-flash/bootloader) (CI rebuilds it and checks it matches). On the X4 it reads the face buttons the way the X4 Dualbooter's does; unlike that one, it switches rather than needing the button held for the second firmware every time. On the X4 Pro it reads the right button; the left one can't be used, since holding it at power-on starts the chip's download mode. [How it was worked out](docs/dual-boot.md).
+- **In a safe order:** both firmwares are written and verified first, the slot that isn't starting before the one that is, and the bootloader last. Before it's replaced, the reader's own bootloader is kept on this computer.
+- **Updating:** with dual boot on, **Install** asks which of the two firmwares to replace (`--slot` on the command line); the other stays, and the one installed starts. Don't let a firmware update itself over Wi-Fi: it would write over the other one.
+- **Turning it off** keeps the firmware you choose and puts the reader's own bootloader back (or ESP-IDF's standard one, if its own wasn't kept on this computer). A reader set up by the X4 Dualbooter can be taken back too; pass `--bootloader x4-original-bootloader.bin` to restore the copy it saved.
 
 ## Where things are kept
 
@@ -314,6 +329,7 @@ The bootloader, settings, books and SD card are never touched, and the previous 
 | Settings (`app.txt`, `graphics.txt`), and a `crash.txt` report if the app ever fails | `xwa-tool` in the configuration folder: `%APPDATA%` · `~/.config` · `~/Library/Application Support` |
 | Noto fonts (`fonts`) and sharper diagrams (`diagrams`), kept for next time | `xwa-tool` in the cache folder: `%LOCALAPPDATA%` · `~/.cache` · `~/Library/Caches` |
 | Downloaded ZIM files | Your Downloads folder, unless you choose another |
+| Readers' own bootloaders, kept when dual boot is turned on (`bootloaders/<MAC address>.bin`) | `xwa-tool` in the data folder: `%APPDATA%` · `~/.local/share` · `~/Library/Application Support` |
 
 Deleting the cache folders is safe; they're filled again when needed.
 
@@ -354,5 +370,6 @@ It stands on the work of many others:
 - **[Plangothic](https://github.com/Fitzgerald-Porthmouth-Koenigsegg/Plangothic-Project)**, **[Sealie](https://github.com/iebb/sealie)**, **[NewGardiner](https://github.com/nederhof/newgardiner)**, **[Mallige](https://github.com/TantryTuluFonts/Mallige_unicode)** and **[GNU Unifont](https://unifoundry.com/unifont/)** draw rare characters, when chosen (SIL Open Font License; Unifont is also under the GNU GPL with the font embedding exception).
 - **[Ubuntu](https://design.ubuntu.com/font)** and Noto Sans draw the app's screen, as on the reader (Ubuntu Font Licence; SIL Open Font License).
 - **[CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)** and **[CPR-vCodex](https://github.com/franssjz/cpr-vcodex)**: the firmware these archives are made for, whose menus and icons the app draws.
+- **[LowIO's X4 Dualbooter](https://lowio.xyz/tools/dualboot-x4/)**: xwa-tool's dual bootloader does what its bootloader does, worked out from that binary. **[PaperPaw](https://github.com/hthoene/paperpaw)**'s `paperpaw-dualboot:1` marker tells firmware not to update itself over the other slot. **[ESP-IDF](https://github.com/espressif/esp-idf)** (Apache 2.0) is what the bootloader is built on.
 
 The font licences are in [`licenses/`](licenses/). Every other dependency is listed with its licence in `THIRD-PARTY-LICENSES.txt` in each release.

@@ -143,6 +143,7 @@ impl App {
             Screen::Downloads => self.downloads_page(),
             Screen::Italic => self.italic_page(),
             Screen::Firmware => self.firmware_page(),
+            Screen::DualBoot => self.dual_page(),
             Screen::Read => self.read_page(),
             Screen::Article => self.article_page(),
             Screen::Contents => self.contents_page(),
@@ -1012,6 +1013,107 @@ impl App {
             Row::new(Kind::Action, "Install")
                 .on_press_maybe(self.can_install().then_some(Message::AskInstallFirmware)),
         ];
+        if matches!(self.prefs.model, Model::X4 | Model::X4Pro) {
+            let button = self.dual_button();
+            page.rows.push(
+                Row::new(Kind::Item, "Dual boot")
+                    .subtitle(format!("Two firmwares, switched with {button}"))
+                    .tip(format!(
+                        "Puts two firmwares on the reader, this one and another such as \
+                         CrossPoint. Holding {button} as the reader starts switches to the \
+                         other, which then starts each time until you switch back."
+                    ))
+                    .opens()
+                    .on_press(Message::Open(Screen::DualBoot)),
+            );
+        }
+        page.bottom = 150.0;
+        page
+    }
+
+    fn dual_page(&self) -> Page {
+        let mut page = Page {
+            title: "Dual boot".into(),
+            subtitle: None,
+            back: true,
+            top: 0.0,
+            bottom: 0.0,
+            rows: Vec::new(),
+            note: None,
+            hints: LIST_HINTS,
+        };
+        if self.install.running() {
+            page.top = COPY_TOP + progress_height(None);
+            page.rows = vec![if self.install.step().unwrap_or(0) <= 1 {
+                stop_row(&self.install, "Stop", Message::CancelInstall)
+            } else {
+                Row::new(Kind::Info, "Keep the reader plugged in")
+                    .subtitle("Writing takes a few minutes")
+            }];
+            return page;
+        }
+        let reader = Row::new(Kind::Item, "Reader").tip(
+            "Choose to look at what is on the reader: whether it has dual boot, and its \
+             two firmwares. It restarts to be looked at; nothing is written.",
+        );
+        let reader = match (self.readers.as_slice(), &self.dual.reader) {
+            ([], _) => reader.subtitle("Connect it by USB and switch it on"),
+            ([_], Some(Ok((_, r)))) => reader.subtitle(if r.can_dual_boot() {
+                format!("{} · dual boot {}", r.model.name(), r.bootloader.describe())
+            } else {
+                format!("{} · dual boot works only on the X4", r.model.name())
+            }),
+            ([_], Some(Err(e))) => reader
+                .subtitle("Could not look at it; choose to try again")
+                .tip(e.clone()),
+            ([one], None) => reader.subtitle(format!(
+                "Connected on {} · choose to look at what is on it",
+                one.name
+            )),
+            (more, _) => reader.subtitle(format!("{} connected: connect only one", more.len())),
+        };
+        let reader =
+            reader.on_press_maybe((self.readers.len() == 1).then_some(Message::LookAtReader));
+        let button = self.dual_button();
+        // The one that starts: the reader's when it has dual boot, else the
+        // first, which starts once dual boot is turned on.
+        let starts = match self.dual.looked() {
+            Some(r) if r.bootloader.is_dual() => r.booting,
+            _ => 0,
+        };
+        let slot = |i: usize, title: &str| {
+            let when = if i == starts {
+                "starts now".to_string()
+            } else {
+                format!("hold {button}")
+            };
+            Row::new(Kind::Item, title)
+                .subtitle(format!("{} · {when}", self.slot_name(i)))
+                .tip(format!(
+                    "The one there now, the latest release of a firmware project, or a file. \
+                     Holding {button} as the reader starts switches between the two \
+                     firmwares."
+                ))
+                .opens()
+                .on_press(Message::Choose(Choice::Slot(i)))
+        };
+        let on = self.dual.looked().is_some_and(|r| r.bootloader.is_dual());
+        page.rows = vec![
+            reader,
+            slot(0, "First firmware"),
+            slot(1, "Second firmware"),
+            Row::new(
+                Kind::Action,
+                if on { "Install" } else { "Turn dual boot on" },
+            )
+            .on_press_maybe(self.can_install_dual().then_some(Message::AskInstallDual)),
+        ];
+        if on {
+            page.rows.push(
+                Row::new(Kind::Action, "Turn dual boot off")
+                    .on_press_maybe(self.can_remove_dual().then_some(Message::AskRemoveDual)),
+            );
+        }
         page.bottom = 150.0;
         page
     }
@@ -1429,6 +1531,11 @@ impl App {
                 progress_view(&self.install, None),
             ]
             .into(),
+            Screen::DualBoot if self.install.running() => column![
+                heading("Dual boot", "on the e-reader", w),
+                progress_view(&self.install, None),
+            ]
+            .into(),
             Screen::Card if self.font_work.running() => {
                 let what = self.archive.as_deref().map(file_name).unwrap_or_default();
                 column![
@@ -1478,6 +1585,16 @@ impl App {
                     "The firmware goes into the reader's spare slot and is checked before the \
                      reader is set to start from it. Books, settings and the SD card are kept.",
                 ),
+            },
+            Screen::DualBoot => match &self.install {
+                Job::Finished(Ok(s)) => note(s),
+                Job::Finished(Err(e)) => note(&format!("It did not work: {e}")),
+                _ => note(&format!(
+                    "Hold {} while the reader starts to switch to the other firmware. It \
+                     then starts each time, until you switch back. Books, settings and the \
+                     SD card are kept.",
+                    self.dual_button()
+                )),
             },
             Screen::Settings => note(&format!(
                 "On the keyboard: the arrows move, Enter chooses, Esc goes back, Page Up and Page Down turn pages. {MODIFIER} with + and − changes the size, {MODIFIER} 0 fits it to the screen."
@@ -1850,6 +1967,43 @@ impl App {
                 )),
             ),
             Popup::Choose(Choice::Firmware) => ("Firmware", None),
+            Popup::Choose(Choice::Slot(0)) => ("First firmware", None),
+            Popup::Choose(Choice::Slot(_)) => ("Second firmware", None),
+            Popup::ChooseSlot => (
+                "In place of which?",
+                Some(format!(
+                    "The reader has dual boot. {} goes in place of one of its two \
+                     firmwares, and starts from then on.",
+                    self.firmware_name()
+                )),
+            ),
+            Popup::InstallDual => (
+                "Turn dual boot on?",
+                Some(format!(
+                    "{} starts, and holding {} as the reader starts switches to {}, and \
+                     back. {}Books, settings and the SD card are kept. Keep the cable plugged \
+                     in until it is done.",
+                    self.slot_name(0),
+                    self.dual_button(),
+                    self.slot_name(1),
+                    if self.dual.looked().is_some_and(|r| r.has_current_dual()) {
+                        ""
+                    } else if self.dual.looked().is_some_and(|r| r.bootloader.is_dual()) {
+                        "The reader's dual bootloader is replaced by this version's. "
+                    } else {
+                        "The reader's bootloader is replaced; its own is kept on this \
+                         computer, to put back. "
+                    }
+                )),
+            ),
+            Popup::RemoveDual => (
+                "Turn dual boot off?",
+                Some(
+                    "The reader then starts only the firmware you keep, and its own \
+                     bootloader goes back on. Nothing else is written."
+                        .into(),
+                ),
+            ),
             Popup::Choose(Choice::Device) => ("Device", None),
             Popup::Choose(Choice::Case) => ("Case", None),
             Popup::Choose(Choice::Size) => ("Display size", None),
@@ -1948,6 +2102,71 @@ impl App {
                 }
                 rows
             }
+            Popup::Choose(Choice::Slot(slot)) => {
+                use crate::app::SlotChoice;
+                use xwa_flash::release::PROJECTS;
+                let chosen = &self.dual.choice[slot];
+                let there = self
+                    .dual
+                    .looked()
+                    .map(|r| r.slots[slot].label())
+                    .unwrap_or_else(|| "What is there now".into());
+                let mut rows = vec![
+                    pick(
+                        "Keep it".into(),
+                        *chosen == SlotChoice::Keep,
+                        Message::ChooseForSlot(slot, SlotChoice::Keep),
+                    )
+                    .subtitle(there),
+                ];
+                for (i, project) in PROJECTS.iter().enumerate() {
+                    let row = pick(
+                        project.name.into(),
+                        *chosen == SlotChoice::Project(i),
+                        Message::ChooseForSlot(slot, SlotChoice::Project(i)),
+                    );
+                    let reads = if project.reads_xwa {
+                        " · opens XWA archives"
+                    } else {
+                        ""
+                    };
+                    rows.push(match (self.dual_release(i), self.dual.releases.get(i)) {
+                        (Some(r), _) => row.subtitle(format!("{}{reads}", r.tag)),
+                        (None, Some(Some(Ok(_)))) => {
+                            let mut row = row.subtitle(format!(
+                                "No release for the {}",
+                                self.dual_model().name()
+                            ));
+                            row.on_press = None;
+                            row
+                        }
+                        (None, Some(Some(Err(e)))) => {
+                            let mut row = row.subtitle("Could not get its releases").tip(e.clone());
+                            row.on_press = None;
+                            row
+                        }
+                        (None, _) => {
+                            let mut row = row.subtitle("Looking for releases…");
+                            row.on_press = None;
+                            row
+                        }
+                    });
+                }
+                rows.push(
+                    pick(
+                        "A file on this computer".into(),
+                        matches!(chosen, SlotChoice::File(_)),
+                        Message::ChooseSlotFile(slot),
+                    )
+                    .subtitle(match self.dual_model() {
+                        xwa_flash::Model::X4 => {
+                            "Any firmware for the X4, such as TRMNL's or the stock one".into()
+                        }
+                        model => format!("Any firmware for the {}", model.name()),
+                    }),
+                );
+                rows
+            }
             Popup::Choose(Choice::Graphics) => Graphics::choices()
                 .into_iter()
                 .map(|g| {
@@ -1983,7 +2202,7 @@ impl App {
                 rows
             }
             Popup::Download(i) => self.download_actions(i),
-            _ => popup_actions(p),
+            _ => popup_actions(self, p),
         }
     }
 
@@ -2087,7 +2306,7 @@ fn resize_handles(
 }
 
 /// The choices in a popup that asks what to do.
-fn popup_actions(p: Popup) -> Vec<Row<Message>> {
+fn popup_actions(app: &App, p: Popup) -> Vec<Row<Message>> {
     match p {
         Popup::Power => vec![
             Row::new(Kind::Item, "Sleep")
@@ -2115,6 +2334,36 @@ fn popup_actions(p: Popup) -> Vec<Row<Message>> {
             Row::new(Kind::Item, "Install").on_press(Message::InstallFirmware),
             Row::new(Kind::Item, "Cancel").on_press(Message::ClosePopup),
         ],
+        Popup::ChooseSlot => vec![
+            Row::new(Kind::Item, "The first firmware")
+                .subtitle(format!("Now {}", app.slot_labels[0]))
+                .on_press(Message::InstallInto(0)),
+            Row::new(Kind::Item, "The second firmware")
+                .subtitle(format!("Now {}", app.slot_labels[1]))
+                .on_press(Message::InstallInto(1)),
+            Row::new(Kind::Item, "Cancel").on_press(Message::ClosePopup),
+        ],
+        Popup::InstallDual => vec![
+            Row::new(Kind::Item, "Turn it on").on_press(Message::InstallDual),
+            Row::new(Kind::Item, "Cancel").on_press(Message::ClosePopup),
+        ],
+        Popup::RemoveDual => {
+            let label = |i: usize| {
+                app.dual
+                    .looked()
+                    .map(|r| r.slots[i].label())
+                    .unwrap_or_default()
+            };
+            vec![
+                Row::new(Kind::Item, "Keep the first")
+                    .subtitle(label(0))
+                    .on_press(Message::RemoveDual(0)),
+                Row::new(Kind::Item, "Keep the second")
+                    .subtitle(label(1))
+                    .on_press(Message::RemoveDual(1)),
+                Row::new(Kind::Item, "Cancel").on_press(Message::ClosePopup),
+            ]
+        }
         Popup::StopConversion => vec![
             Row::new(Kind::Item, "Keep converting").on_press(Message::ClosePopup),
             Row::new(Kind::Item, "Stop").on_press(Message::CancelConversion),
