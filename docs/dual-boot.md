@@ -158,11 +158,12 @@ update themselves there.
 ## What xwa-tool writes
 
 The bootloader reads the partition table from the flash as it starts, so it
-works with any table that has OTA data and two app slots. xwa-tool turns it
-on for the tables it knows: the X4's (`nvs` 0x9000, `otadata` 0xE000, two
-0x640000 app slots, `spiffs`, `coredump`) and the X4 Pro's (the same with
-two 0x7E0000 app slots, `spiffs` at 0xFD0000 and `coredump` at 0xFE4000).
-Before anything is written, every firmware is downloaded and
+works with any table that has OTA data and two app slots. xwa-tool knows the
+X4's (`nvs` 0x9000, `otadata` 0xE000, two 0x640000 app slots, `spiffs`,
+`coredump`) and the X4 Pro's (the same with two 0x7E0000 app slots, `spiffs`
+at 0xFD0000 and `coredump` at 0xFE4000). It takes any other table with one
+OTA data partition and two app slots, 64 KB aligned, apart and within the
+16 MB flash, naming the reader by its chip. Before anything is written, every firmware is downloaded and
 checked, as is any firmware the reader is to keep. Then, with each write
 verified (its MD5 read back) before the next starts:
 

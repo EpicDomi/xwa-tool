@@ -1,10 +1,11 @@
 //! Installs firmware on an Xteink e-reader over USB, as the CrossPoint
-//! and CPR-vCodex browser flashers do: the reader's partition table must be
-//! one of the known Xteink layouts, the firmware goes into the app slot not
-//! in use and is verified there, and only then is the OTA data switched to
-//! boot it. The partition table, settings (NVS) and the SD card are never
-//! touched, the firmware in the other slot stays as it was, and so does the
-//! bootloader, except to turn [`dualboot`] on or off.
+//! and CPR-vCodex browser flashers do: the reader's partition table must
+//! have OTA data and two app slots (the known Xteink layouts name the
+//! reader), the firmware goes into the app slot not in use and is verified
+//! there, and only then is the OTA data switched to boot it. The partition
+//! table, settings (NVS) and the SD card are never touched, the firmware in
+//! the other slot stays as it was, and so does the bootloader, except to
+//! turn [`dualboot`] on or off.
 //!
 //! [`image`] checks a firmware file, [`layout`] the reader's partitions and
 //! OTA data, [`release`] finds firmware in GitHub releases, [`dualboot`]

@@ -1,9 +1,11 @@
-//! The reader's partition table and OTA data. Firmware goes only onto a
-//! reader whose partitions are one of the known Xteink layouts (as the
-//! factory and CrossPoint-based firmware lay them out), into the app slot
-//! the OTA data says is not in use; the OTA data then says to boot it.
+//! The reader's partition table and OTA data. Firmware goes into the app
+//! slot the OTA data says is not in use, and the OTA data then says to boot
+//! it, as the firmware's own updates do. The known Xteink layouts (as the
+//! factory and CrossPoint-based firmware lay them out) name the reader;
+//! any other table with OTA data and two app slots that fit the flash is
+//! used as it is.
 
-use crate::{Error, Model, Result};
+use crate::{Chip, Error, Model, Result};
 
 /// Where the partition table is, and how much of it to read.
 pub const TABLE_AT: u32 = 0x8000;
@@ -20,7 +22,22 @@ pub enum Kind {
     App1,
     Spiffs,
     Coredump,
-    Other,
+    /// Any other type and subtype.
+    Other(u8, u8),
+}
+
+impl Kind {
+    fn name(self) -> String {
+        match self {
+            Kind::Nvs => "nvs".into(),
+            Kind::OtaData => "otadata".into(),
+            Kind::App0 => "app0".into(),
+            Kind::App1 => "app1".into(),
+            Kind::Spiffs => "spiffs".into(),
+            Kind::Coredump => "coredump".into(),
+            Kind::Other(t, s) => format!("{t:#x}/{s:#x}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +65,7 @@ pub fn parse_table(data: &[u8]) -> Vec<Partition> {
             (1, 2) => Kind::Nvs,
             (1, 3) => Kind::Coredump,
             (1, 0x82) => Kind::Spiffs,
-            _ => Kind::Other,
+            (t, s) => Kind::Other(t, s),
         };
         let u32_at = |at: usize| u32::from_le_bytes(e[at..at + 4].try_into().unwrap());
         out.push(Partition {
@@ -102,30 +119,101 @@ const LAYOUTS: &[(Model, [Partition; 6])] = &[
     ),
 ];
 
+/// The readers' flash: 16 MB.
+const FLASH: u64 = 16 << 20;
+/// App slots start on a 64 KB boundary (the cache maps them in 64 KB pages).
+const APP_ALIGN: u32 = 0x10000;
+
 /// A reader's layout: its model, and where its OTA data and slots are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     pub model: Model,
     pub otadata: u32,
     pub slots: [Partition; 2],
+    /// Whether the table is one of the known Xteink layouts.
+    pub known: bool,
 }
 
-/// Which reader a partition table is, if it is one of the known layouts.
-pub fn identify(table: &[Partition]) -> Result<Layout> {
-    let (model, parts) = LAYOUTS
-        .iter()
-        .find(|(_, l)| table == l.as_slice())
-        .ok_or_else(|| {
-            Error::Reader(
-                "its partition table is not one of the Xteink layouts, so nothing was \
-                 written; flash it once with the CrossPoint web installer first"
-                    .into(),
-            )
-        })?;
+impl Layout {
+    /// The largest firmware that fits either slot.
+    pub fn slot_size(&self) -> u32 {
+        self.slots[0].size.min(self.slots[1].size)
+    }
+}
+
+/// Which reader a partition table on `chip` is, and where its OTA data and
+/// slots are. A known layout names the reader. Any other table is used if
+/// it has one OTA data partition and the two app slots, all within the
+/// flash and apart; the reader is then named by its chip (and, on the
+/// ESP32-C3, its slot size: the X3's are larger than the X4's).
+pub fn identify(table: &[Partition], chip: Chip) -> Result<Layout> {
+    if let Some((model, parts)) = LAYOUTS.iter().find(|(_, l)| table == l.as_slice()) {
+        if model.chip() != chip {
+            return Err(Error::Reader(format!(
+                "its partitions are an {}'s but its chip is an {}; nothing was written",
+                model.name(),
+                chip.name()
+            )));
+        }
+        return Ok(Layout {
+            model: *model,
+            otadata: parts[1].offset,
+            slots: [parts[2], parts[3]],
+            known: true,
+        });
+    }
+    let refuse = |why: &str| {
+        let found = if table.is_empty() {
+            "nothing".to_string()
+        } else {
+            table
+                .iter()
+                .map(|p| format!("{} {:#x}+{:#x}", p.kind.name(), p.offset, p.size))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        Error::Reader(format!(
+            "its partition table {why}, so nothing was written (found: {found})"
+        ))
+    };
+    if table.is_empty() {
+        return Err(refuse("could not be found"));
+    }
+    let only = |kind: Kind| {
+        let mut of = table.iter().filter(|p| p.kind == kind);
+        match (of.next(), of.next()) {
+            (Some(p), None) => Some(*p),
+            _ => None,
+        }
+    };
+    let (Some(otadata), Some(app0), Some(app1)) =
+        (only(Kind::OtaData), only(Kind::App0), only(Kind::App1))
+    else {
+        return Err(refuse("has no OTA data or not two app slots"));
+    };
+    let inside = |p: &Partition| p.size > 0 && p.offset as u64 + p.size as u64 <= FLASH;
+    let apart = |a: &Partition, b: &Partition| {
+        a.offset as u64 + a.size as u64 <= b.offset as u64
+            || b.offset as u64 + b.size as u64 <= a.offset as u64
+    };
+    let parts = [otadata, app0, app1];
+    if otadata.size < OTADATA_LEN
+        || [app0, app1].iter().any(|p| p.offset % APP_ALIGN != 0)
+        || !parts.iter().all(inside)
+        || !(apart(&otadata, &app0) && apart(&otadata, &app1) && apart(&app0, &app1))
+    {
+        return Err(refuse("has slots that overlap or don't fit the flash"));
+    }
+    let model = match chip {
+        Chip::Esp32s3 => Model::X4Pro,
+        Chip::Esp32c3 if app0.size.min(app1.size) > 0x640000 => Model::X3,
+        Chip::Esp32c3 => Model::X4,
+    };
     Ok(Layout {
-        model: *model,
-        otadata: parts[1].offset,
-        slots: [parts[2], parts[3]],
+        model,
+        otadata: otadata.offset,
+        slots: [app0, app1],
+        known: false,
     })
 }
 
@@ -277,7 +365,7 @@ mod tests {
                 Kind::Nvs => (1, 2),
                 Kind::Coredump => (1, 3),
                 Kind::Spiffs => (1, 0x82),
-                Kind::Other => (1, 0x99),
+                Kind::Other(t, s) => (t, s),
             };
             let e = &mut out[i * 32..(i + 1) * 32];
             e.fill(0);
@@ -292,18 +380,78 @@ mod tests {
     }
 
     #[test]
-    fn the_three_readers_are_told_apart_and_others_refused() {
+    fn the_three_readers_are_told_apart() {
         for (model, parts) in LAYOUTS {
-            let layout = identify(&parse_table(&table(parts))).unwrap();
+            let layout = identify(&parse_table(&table(parts)), model.chip()).unwrap();
             assert_eq!(layout.model, *model);
+            assert!(layout.known);
             assert_eq!(layout.otadata, 0xE000);
             assert_eq!(layout.slots[0].kind, Kind::App0);
         }
-        // A slot a sector smaller is someone else's layout.
-        let mut odd = LAYOUTS[0].1;
-        odd[3].size -= 0x1000;
-        assert!(identify(&parse_table(&table(&odd))).is_err());
-        assert!(identify(&parse_table(&[0xFF; 4096])).is_err());
+        // An X4's table on an ESP32-S3 isn't an X4.
+        let x4 = table(&LAYOUTS[0].1);
+        let e = identify(&parse_table(&x4), Chip::Esp32s3).unwrap_err();
+        assert!(e.to_string().contains("chip is an"), "{e}");
+    }
+
+    #[test]
+    fn other_tables_with_two_slots_are_used_as_they_are() {
+        // The X4 Pro's slots with a different data partition after them.
+        let mut parts = LAYOUTS[2].1;
+        parts[4] = p(Kind::Other(1, 0x81), 0xFD0000, 0x30000);
+        let layout = identify(&parse_table(&table(&parts)), Chip::Esp32s3).unwrap();
+        assert_eq!(layout.model, Model::X4Pro);
+        assert!(!layout.known);
+        assert_eq!(layout.otadata, 0xE000);
+        assert_eq!(layout.slots, [parts[2], parts[3]]);
+        assert_eq!(layout.slot_size(), 0x7E0000);
+        // A factory app beside the slots is fine.
+        let mut factory = LAYOUTS[2].1;
+        factory[4] = p(Kind::Other(0, 0), 0xFD0000, 0x10000);
+        assert!(identify(&parse_table(&table(&factory)), Chip::Esp32s3).is_ok());
+        // On the C3, the slot size tells the X3 from the X4.
+        let mut x3 = LAYOUTS[1].1;
+        x3[5].size = 0x8000;
+        let layout = identify(&parse_table(&table(&x3)), Chip::Esp32c3).unwrap();
+        assert_eq!((layout.model, layout.known), (Model::X3, false));
+        // Slots of different sizes: the smaller one is what fits.
+        let mut uneven = LAYOUTS[0].1;
+        uneven[3].size -= 0x10000;
+        let layout = identify(&parse_table(&table(&uneven)), Chip::Esp32c3).unwrap();
+        assert_eq!((layout.model, layout.slot_size()), (Model::X4, 0x630000));
+    }
+
+    #[test]
+    fn tables_without_room_for_an_update_are_refused_and_described() {
+        let refused = |parts: &[Partition]| {
+            identify(&parse_table(&table(parts)), Chip::Esp32s3)
+                .unwrap_err()
+                .to_string()
+        };
+        let e = identify(&parse_table(&[0xFF; 4096]), Chip::Esp32s3).unwrap_err();
+        assert!(e.to_string().contains("could not be found"), "{e}");
+        let base = LAYOUTS[2].1;
+        // One slot only.
+        let e = refused(&[base[0], base[1], base[2], base[4]]);
+        assert!(e.contains("not two app slots"), "{e}");
+        assert!(e.contains("app0 0x10000+0x7e0000"), "{e}");
+        // A second ota_0 is refused.
+        let e = refused(&[base[0], base[1], base[2], base[2], base[3]]);
+        assert!(e.contains("not two app slots"), "{e}");
+        // Overlapping slots, a slot past 16 MB, an unaligned slot.
+        let mut bad = base;
+        bad[3].offset = 0x700000;
+        assert!(refused(&bad).contains("overlap"));
+        let mut bad = base;
+        bad[3].size = 0x900000;
+        assert!(refused(&bad).contains("overlap"));
+        let mut bad = base;
+        bad[3].offset += 0x1000;
+        assert!(refused(&bad).contains("overlap"));
+        // Unknown partitions are named by type and subtype.
+        let mut other = base;
+        other[1] = p(Kind::Other(1, 0x99), 0xE000, 0x2000);
+        assert!(refused(&other).contains("0x1/0x99 0xe000+0x2000"));
     }
 
     fn entry(seq: u32, state: u32) -> Vec<u8> {
