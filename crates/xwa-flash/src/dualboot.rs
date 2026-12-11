@@ -32,12 +32,13 @@ pub fn bootloader(model: Model) -> Option<&'static [u8]> {
 }
 
 /// ESP-IDF's own bootloader for `model`: put back when dual boot is taken
-/// off and the reader's own was not kept.
-pub fn plain(model: Model) -> Option<&'static [u8]> {
+/// off and the reader's own was not kept, and when a reader is repaired.
+/// The X3 takes the X4's: the same chip and flash, and the bootloader reads
+/// the partition table from the flash.
+pub fn plain(model: Model) -> &'static [u8] {
     match model {
-        Model::X4 => Some(X4_PLAIN),
-        Model::X4Pro => Some(X4PRO_PLAIN),
-        Model::X3 => None,
+        Model::X4 | Model::X3 => X4_PLAIN,
+        Model::X4Pro => X4PRO_PLAIN,
     }
 }
 
@@ -274,7 +275,7 @@ mod tests {
     fn the_committed_bootloaders_are_what_they_say() {
         for (model, other) in [(Model::X4, Model::X4Pro), (Model::X4Pro, Model::X4)] {
             let dual = bootloader(model).unwrap();
-            let plain = plain(model).unwrap();
+            let plain = plain(model);
             assert_eq!(Bootloader::identify(dual), Bootloader::Dual);
             assert!(contains(dual, PAPERPAW), "it tells PaperPaw too");
             assert_eq!(Bootloader::identify(plain), Bootloader::Single);

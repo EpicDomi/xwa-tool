@@ -195,6 +195,15 @@ enum Command {
         /// installed is the one that starts, until the button is held.
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
         slot: Option<u8>,
+        /// Lay the reader out again as it came (its bootloader, partition
+        /// table and OTA data; settings are kept) and install the firmware,
+        /// for a reader that had another model's firmware written to it.
+        #[arg(long, conflicts_with = "slot")]
+        repair: bool,
+        /// With --repair, which reader it is; needed for an X4 or X3, whose
+        /// chip is the same.
+        #[arg(long, value_enum, requires = "repair")]
+        device: Option<DeviceArg>,
         /// The reader's serial port, when more than one is connected.
         #[arg(long)]
         port: Option<String>,
@@ -252,6 +261,16 @@ enum DeviceArg {
     X4,
     /// X3: compact profile.
     X3,
+}
+
+impl DeviceArg {
+    fn model(self) -> xwa_flash::Model {
+        match self {
+            DeviceArg::X4Pro => xwa_flash::Model::X4Pro,
+            DeviceArg::X4 => xwa_flash::Model::X4,
+            DeviceArg::X3 => xwa_flash::Model::X3,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -360,6 +379,8 @@ fn main() -> ExitCode {
             file,
             any_firmware,
             slot,
+            repair,
+            device,
             port,
         } => flash(&FlashArgs {
             list,
@@ -368,6 +389,7 @@ fn main() -> ExitCode {
             file: file.as_deref(),
             any_firmware,
             slot: slot.map(|s| s as usize - 1),
+            repair: repair.then(|| device.map(DeviceArg::model)),
             port: port.as_deref(),
         }),
         Command::DualBoot { action } => dual_boot(action),
@@ -770,6 +792,8 @@ struct FlashArgs<'a> {
     file: Option<&'a Path>,
     any_firmware: bool,
     slot: Option<usize>,
+    /// Repair first, as the model given (if one is).
+    repair: Option<Option<xwa_flash::Model>>,
     port: Option<&'a str>,
 }
 
@@ -923,6 +947,31 @@ fn flash(args: &FlashArgs) -> CliResult {
     };
     let port = choose_port(args.port)?;
     let mut progress = Progress::new();
+    let label = |a: &Option<image::AppDesc>| {
+        a.as_ref()
+            .map(image::AppDesc::label)
+            .unwrap_or_else(|| "firmware".into())
+    };
+    if let Some(model) = args.repair {
+        let done = device::repair(&port, model, &source, &mut |stage| {
+            show_stage(&mut progress, stage);
+            true
+        })?;
+        progress.clear();
+        println!(
+            "Repaired the {}: it is laid out as it came, with {} installed.",
+            done.model.name(),
+            label(&done.firmware)
+        );
+        println!(
+            "The start of its flash as it was is kept in {}",
+            done.kept.display()
+        );
+        if !done.restarts {
+            println!("{UNPLUG}");
+        }
+        return Ok(());
+    }
     let installed = device::install(&port, &source, args.slot, &mut |stage| {
         show_stage(&mut progress, stage);
         true
@@ -934,15 +983,19 @@ fn flash(args: &FlashArgs) -> CliResult {
                  (now {first}) or --slot 2 (now {second})"
             )
             .into(),
+            FlashError::Layout { chip, why, .. } => format!(
+                "{why}. `xwa-tool flash --repair` lays it out again as it came and installs \
+                 the firmware{}",
+                match Model::with_chip(chip) {
+                    [one] => format!(" (it is an {})", one.name()),
+                    _ => " (add --device x4 or --device x3)".into(),
+                }
+            )
+            .into(),
             e => e.into(),
         }
     })?;
     progress.clear();
-    let label = |a: &Option<image::AppDesc>| {
-        a.as_ref()
-            .map(image::AppDesc::label)
-            .unwrap_or_else(|| "firmware".into())
-    };
     println!(
         "Installed {} on the {} (in slot {}; it had {}).",
         label(&installed.firmware),

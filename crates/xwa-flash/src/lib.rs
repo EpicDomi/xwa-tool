@@ -2,10 +2,11 @@
 //! and CPR-vCodex browser flashers do: the reader's partition table must
 //! have OTA data and two app slots (the known Xteink layouts name the
 //! reader), the firmware goes into the app slot not in use and is verified
-//! there, and only then is the OTA data switched to boot it. The partition
-//! table, settings (NVS) and the SD card are never touched, the firmware in
-//! the other slot stays as it was, and so does the bootloader, except to
-//! turn [`dualboot`] on or off.
+//! there, and only then is the OTA data switched to boot it. The settings
+//! (NVS) and the SD card are never touched, the firmware in the other slot
+//! stays as it was, and so do the bootloader and partition table, except to
+//! turn [`dualboot`] on or off, and to [`device::repair`] a reader laid out
+//! for another model.
 //!
 //! [`image`] checks a firmware file, [`layout`] the reader's partitions and
 //! OTA data, [`release`] finds firmware in GitHub releases, [`dualboot`]
@@ -31,6 +32,14 @@ impl Model {
             Model::X4 => "Xteink X4",
             Model::X3 => "Xteink X3",
             Model::X4Pro => "Xteink X4 Pro",
+        }
+    }
+
+    /// The models with this chip.
+    pub fn with_chip(chip: Chip) -> &'static [Model] {
+        match chip {
+            Chip::Esp32c3 => &[Model::X4, Model::X3],
+            Chip::Esp32s3 => &[Model::X4Pro],
         }
     }
 
@@ -94,10 +103,20 @@ pub enum Error {
     /// The reader has dual boot, and firmware must go into a slot chosen:
     /// what is in each slot.
     #[error(
-        "the reader has dual boot (two firmwares): choose which slot the firmware goes into, \
-         1 (starts normally) or 2 (starts with a button held)"
+        "the reader has dual boot (two firmwares): choose which of its two slots the firmware \
+         goes into"
     )]
     ChooseSlot([String; 2]),
+    /// The reader's partition table does not suit its chip (another
+    /// model's was written to it), or has no OTA data and two slots for
+    /// firmware to go into. [`device::repair`] lays it out again.
+    #[error("{why}")]
+    Layout {
+        chip: Chip,
+        /// The model whose layout it has, when it is another chip's.
+        found: Option<Model>,
+        why: String,
+    },
     #[error(
         "a slot can be chosen only when the reader has dual boot; without it, firmware goes \
          into the slot not in use"

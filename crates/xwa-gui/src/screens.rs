@@ -1969,6 +1969,38 @@ impl App {
             Popup::Choose(Choice::Firmware) => ("Firmware", None),
             Popup::Choose(Choice::Slot(0)) => ("First firmware", None),
             Popup::Choose(Choice::Slot(_)) => ("Second firmware", None),
+            Popup::Repair { chip, found } => {
+                let models = xwa_flash::Model::with_chip(chip);
+                let is = match models {
+                    [one] => format!("The reader is an {}", one.name()),
+                    _ => "The reader is an Xteink X4 or X3".to_string(),
+                };
+                let laid = match found {
+                    Some(other) => format!(
+                        "{is}, but its memory is laid out for an {}, as installing another \
+                         model's firmware leaves it",
+                        other.name()
+                    ),
+                    None => format!(
+                        "{is}, but its memory is not laid out for firmware to go on, as \
+                         installing another model's firmware can leave it"
+                    ),
+                };
+                (
+                    "Repair the reader?",
+                    Some(format!(
+                        "{laid}. xwa-tool can lay it out again as it came and install {}{}. Its \
+                         settings and the SD card are kept, and the start of its memory is saved \
+                         on this computer first. Keep the cable plugged in until it is done.",
+                        self.firmware_name(),
+                        if models.len() > 1 {
+                            "; choose which reader it is"
+                        } else {
+                            ""
+                        }
+                    )),
+                )
+            }
             Popup::ChooseSlot => (
                 "In place of which?",
                 Some(format!(
@@ -2334,6 +2366,25 @@ fn popup_actions(app: &App, p: Popup) -> Vec<Row<Message>> {
             Row::new(Kind::Item, "Install").on_press(Message::InstallFirmware),
             Row::new(Kind::Item, "Cancel").on_press(Message::ClosePopup),
         ],
+        Popup::Repair { chip, .. } => {
+            let models = xwa_flash::Model::with_chip(chip);
+            let mut rows: Vec<_> = models
+                .iter()
+                .map(|&m| {
+                    Row::new(
+                        Kind::Item,
+                        if models.len() == 1 {
+                            "Repair and install".to_string()
+                        } else {
+                            format!("Repair as an {}", m.name())
+                        },
+                    )
+                    .on_press(Message::Repair(m))
+                })
+                .collect();
+            rows.push(Row::new(Kind::Item, "Cancel").on_press(Message::ClosePopup));
+            rows
+        }
         Popup::ChooseSlot => vec![
             Row::new(Kind::Item, "The first firmware")
                 .subtitle(format!("Now {}", app.slot_labels[0]))
