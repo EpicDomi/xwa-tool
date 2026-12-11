@@ -32,6 +32,50 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum DualBootAction {
+    /// Show what is on the reader: whether it has dual boot, and the
+    /// firmware in each slot. Nothing is written (the reader restarts).
+    Status {
+        /// The reader's serial port, when more than one is connected.
+        #[arg(long)]
+        port: Option<String>,
+    },
+    /// Turn dual boot on, with firmware for each slot: `keep` (what is in
+    /// the slot now), a project's latest release (`crosspoint`, see
+    /// `xwa-tool flash --list --project crosspoint`) or one of its
+    /// releases (`crosspoint@v2.0.1`), or a firmware file. The reader's
+    /// own bootloader is kept on this computer, to put back with `remove`.
+    Install {
+        /// The first firmware (slot 1), which starts until the button is
+        /// held.
+        #[arg(long)]
+        first: String,
+        /// The second firmware (slot 2): holding a button as the reader
+        /// starts switches to it (a face button on the X4, the right button
+        /// on the X4 Pro), and back.
+        #[arg(long)]
+        second: String,
+        /// The reader's serial port, when more than one is connected.
+        #[arg(long)]
+        port: Option<String>,
+    },
+    /// Take dual boot off, keeping the firmware in one slot. The reader's
+    /// own bootloader goes back on if it was kept here, else ESP-IDF's.
+    Remove {
+        /// The slot whose firmware stays: 1 or 2.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
+        keep: u8,
+        /// Put this bootloader back instead (such as the
+        /// x4-original-bootloader.bin the X4 Dualbooter saved).
+        #[arg(long)]
+        bootloader: Option<PathBuf>,
+        /// The reader's serial port, when more than one is connected.
+        #[arg(long)]
+        port: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Convert a ZIM file into an XWA archive.
     Convert {
@@ -128,12 +172,16 @@ enum Command {
     },
     /// Install firmware on an Xteink reader connected by USB: the latest
     /// release of the reader's firmware unless told otherwise. It goes into
-    /// the firmware slot not in use; books, settings and the SD card are
-    /// kept.
+    /// the firmware slot not in use (with dual boot, the slot chosen);
+    /// books, settings and the SD card are kept.
     Flash {
         /// List the releases, and the readers connected, without installing.
         #[arg(long)]
         list: bool,
+        /// Install another project's firmware (see --list --project);
+        /// needs --any-firmware unless it reads XWA archives.
+        #[arg(long, conflicts_with = "file")]
+        project: Option<String>,
         /// Install this release (its tag) instead of the latest.
         #[arg(long, conflicts_with = "file")]
         release: Option<String>,
@@ -143,9 +191,21 @@ enum Command {
         /// Allow firmware other than the releases (any valid firmware file).
         #[arg(long)]
         any_firmware: bool,
+        /// With dual boot, the slot to install into: 1 or 2. The firmware
+        /// installed is the one that starts, until the button is held.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
+        slot: Option<u8>,
         /// The reader's serial port, when more than one is connected.
         #[arg(long)]
         port: Option<String>,
+    },
+    /// Two firmwares on an Xteink X4 or X4 Pro. One starts each time it is
+    /// switched on; holding a button as it starts switches to the other,
+    /// which then starts each time (a face button on the X4, the right
+    /// button on the X4 Pro).
+    DualBoot {
+        #[command(subcommand)]
+        action: DualBootAction,
     },
     /// Download every Noto font the fallback font could need (about 120 MB),
     /// so conversions made offline later still get a complete one.
@@ -295,11 +355,22 @@ fn main() -> ExitCode {
         Command::DownloadFonts { font_cache } => download_fonts(font_cache),
         Command::Flash {
             list,
+            project,
             release,
             file,
-            any_firmware: _,
+            any_firmware,
+            slot,
             port,
-        } => flash(list, release.as_deref(), file.as_deref(), port.as_deref()),
+        } => flash(&FlashArgs {
+            list,
+            project: project.as_deref(),
+            tag: release.as_deref(),
+            file: file.as_deref(),
+            any_firmware,
+            slot: slot.map(|s| s as usize - 1),
+            port: port.as_deref(),
+        }),
+        Command::DualBoot { action } => dual_boot(action),
         Command::CompleteFont {
             file,
             font_cache,
@@ -692,24 +763,118 @@ fn overwrite(line: &str, shown: usize) -> String {
     format!("\r{line}{}", " ".repeat(pad))
 }
 
-fn flash(list: bool, tag: Option<&str>, file: Option<&Path>, port: Option<&str>) -> CliResult {
-    use xwa_flash::device::{self, Source, Stage};
-    use xwa_flash::release::{self, FIRMWARE_REPO};
-    use xwa_flash::{Model, image};
+struct FlashArgs<'a> {
+    list: bool,
+    project: Option<&'a str>,
+    tag: Option<&'a str>,
+    file: Option<&'a Path>,
+    any_firmware: bool,
+    slot: Option<usize>,
+    port: Option<&'a str>,
+}
 
-    let ports = device::ports();
-    let releases = || release::releases(FIRMWARE_REPO);
-    if list {
-        let releases = releases().unwrap_or_else(|e| {
+/// The project named on the command line, or this app's own.
+fn project(id: Option<&str>) -> Result<&'static xwa_flash::release::Project, String> {
+    use xwa_flash::release::{PROJECTS, Project};
+    match id {
+        None => Ok(&PROJECTS[0]),
+        Some(id) => Project::find(id).ok_or_else(|| {
+            let ids: Vec<_> = PROJECTS.iter().map(|p| p.id).collect();
+            format!("no firmware project {id}; there are {}", ids.join(", "))
+        }),
+    }
+}
+
+/// A release of `project`: the one tagged `tag`, else the latest.
+fn choose_release(
+    project: &xwa_flash::release::Project,
+    tag: Option<&str>,
+) -> Result<xwa_flash::release::Release, Box<dyn Error>> {
+    let releases = project.releases()?;
+    let chosen = match tag {
+        Some(tag) => releases.iter().find(|r| r.tag == tag),
+        None => xwa_flash::release::latest(&releases),
+    };
+    let r = chosen.cloned().ok_or_else(|| match tag {
+        Some(t) => format!("{} has no release {t}", project.repo),
+        None => format!("{} has no releases yet", project.repo),
+    })?;
+    Ok(r)
+}
+
+/// The firmware file at `path`, checked.
+fn firmware_file(path: &Path) -> Result<xwa_flash::device::Source, Box<dyn Error>> {
+    let data = std::fs::read(path)?;
+    let info = xwa_flash::image::check(&data)?;
+    println!(
+        "{}: firmware for the {}{}",
+        path.display(),
+        info.chip.name(),
+        info.app
+            .map(|a| format!(", {}", a.label()))
+            .unwrap_or_default()
+    );
+    Ok(xwa_flash::device::Source::File(data))
+}
+
+/// The reader to use: the one on `port`, or the only one connected.
+fn choose_port(port: Option<&str>) -> Result<xwa_flash::device::Port, String> {
+    let ports = xwa_flash::device::ports();
+    match (port, ports.as_slice()) {
+        (Some(name), _) => ports
+            .iter()
+            .find(|p| p.name == name)
+            .cloned()
+            .ok_or_else(|| format!("no Xteink reader on {name}")),
+        (None, [one]) => Ok(one.clone()),
+        (None, []) => Err("no reader is connected: connect it by USB and switch it on".into()),
+        (None, _) => Err("more than one reader is connected: choose one with --port".into()),
+    }
+}
+
+/// Shows a firmware [`Stage`](xwa_flash::device::Stage) on the progress line.
+fn show_stage(progress: &mut Progress, stage: xwa_flash::device::Stage) {
+    use xwa_flash::device::{Part, Stage};
+    let what = |part: Part| match part {
+        Part::Firmware(slot) => format!("slot {}", slot + 1),
+        Part::Bootloader => "the bootloader".into(),
+    };
+    match stage {
+        Stage::Connecting => progress.update("connecting", 0, 1),
+        Stage::Downloading(part, done, total) => {
+            progress.update(&format!("downloading for {}", what(part)), done, total)
+        }
+        Stage::Writing(part, f) => progress.update(
+            &format!("writing {}", what(part)),
+            (f * 1000.0) as u64,
+            1000,
+        ),
+        Stage::Verifying(part) => progress.update(&format!("verifying {}", what(part)), 1, 1),
+        Stage::Restarting => progress.update("restarting", 1, 1),
+    }
+}
+
+/// What to do once firmware is written on a reader that cannot be restarted
+/// over USB (the X4 Pro).
+const UNPLUG: &str =
+    "Unplug the USB cable, plug it in again, and hold the power button until the reader starts.";
+
+fn flash(args: &FlashArgs) -> CliResult {
+    use xwa_flash::device::{self, Source};
+    use xwa_flash::{Error as FlashError, Model, image};
+
+    let project = project(args.project)?;
+    if args.list {
+        let releases = project.releases().unwrap_or_else(|e| {
             println!("No releases: {e}");
             Vec::new()
         });
         if releases.is_empty() {
-            println!("No releases of {FIRMWARE_REPO} to install.");
+            println!("No releases of {} to install.", project.repo);
         }
         for r in &releases {
             let has = |m: Model| {
-                if r.firmware_for(m).is_some() {
+                if project.firmware(r, m).is_some() {
                     "yes"
                 } else {
                     "no"
@@ -724,7 +889,14 @@ fn flash(list: bool, tag: Option<&str>, file: Option<&Path>, port: Option<&str>)
                 has(Model::X4Pro)
             );
         }
-        match ports.as_slice() {
+        if args.project.is_none() {
+            let others: Vec<_> = xwa_flash::release::PROJECTS[1..]
+                .iter()
+                .map(|p| format!("{} ({})", p.id, p.name))
+                .collect();
+            println!("Other firmware (--project): {}", others.join(", "));
+        }
+        match device::ports().as_slice() {
             [] => println!("No reader is connected by USB."),
             ports => {
                 for p in ports {
@@ -734,63 +906,36 @@ fn flash(list: bool, tag: Option<&str>, file: Option<&Path>, port: Option<&str>)
         }
         return Ok(());
     }
-    let source = match file {
-        Some(path) => {
-            let data = std::fs::read(path)?;
-            let info = image::check(&data)?;
-            println!(
-                "{}: firmware for the {}{}",
-                path.display(),
-                info.chip.name(),
-                info.app
-                    .map(|a| format!(", {}", a.label()))
-                    .unwrap_or_default()
-            );
-            Source::File(data)
-        }
+    if !project.reads_xwa && !args.any_firmware {
+        return Err(format!(
+            "{} cannot open XWA archives; pass --any-firmware to install it anyway",
+            project.name
+        )
+        .into());
+    }
+    let source = match args.file {
+        Some(path) => firmware_file(path)?,
         None => {
-            let releases = releases()?;
-            let chosen = match tag {
-                Some(tag) => releases.into_iter().find(|r| r.tag == tag),
-                // The latest that is not a pre-release, else the latest.
-                None => {
-                    let stable = releases.iter().position(|r| !r.prerelease);
-                    let i = stable.unwrap_or(0);
-                    releases.into_iter().nth(i)
-                }
-            };
-            let r = chosen.ok_or_else(|| match tag {
-                Some(t) => format!("{FIRMWARE_REPO} has no release {t}"),
-                None => format!("{FIRMWARE_REPO} has no releases yet"),
-            })?;
-            println!("Release {} ({})", r.tag, r.date());
-            Source::Release(r)
+            let r = choose_release(project, args.tag)?;
+            println!("{} {} ({})", project.name, r.tag, r.date());
+            Source::Release(project, r)
         }
     };
-    let port = match (port, ports.as_slice()) {
-        (Some(name), _) => ports
-            .iter()
-            .find(|p| p.name == name)
-            .cloned()
-            .ok_or_else(|| format!("no Xteink reader on {name}"))?,
-        (None, [one]) => one.clone(),
-        (None, []) => {
-            return Err("no reader is connected: connect it by USB and switch it on".into());
-        }
-        (None, _) => {
-            return Err("more than one reader is connected: choose one with --port".into());
-        }
-    };
+    let port = choose_port(args.port)?;
     let mut progress = Progress::new();
-    let installed = device::install(&port, &source, &mut |stage| {
-        match stage {
-            Stage::Connecting => progress.update("connecting", 0, 1),
-            Stage::Downloading(done, total) => progress.update("downloading", done, total),
-            Stage::Writing(f) => progress.update("writing", (f * 1000.0) as u64, 1000),
-            Stage::Verifying => progress.update("verifying", 1, 1),
-            Stage::Restarting => progress.update("restarting", 1, 1),
-        }
+    let installed = device::install(&port, &source, args.slot, &mut |stage| {
+        show_stage(&mut progress, stage);
         true
+    })
+    .map_err(|e| -> Box<dyn Error> {
+        match e {
+            FlashError::ChooseSlot([first, second]) => format!(
+                "the reader has dual boot (two firmwares): choose the slot with --slot 1 \
+                 (now {first}) or --slot 2 (now {second})"
+            )
+            .into(),
+            e => e.into(),
+        }
     })?;
     progress.clear();
     let label = |a: &Option<image::AppDesc>| {
@@ -802,13 +947,154 @@ fn flash(list: bool, tag: Option<&str>, file: Option<&Path>, port: Option<&str>)
         "Installed {} on the {} (in slot {}; it had {}).",
         label(&installed.firmware),
         installed.model.name(),
-        installed.slot,
+        installed.slot + 1,
         label(&installed.previous)
     );
-    if !installed.restarts {
+    if installed.dual {
         println!(
-            "Unplug the USB cable, plug it in again, and hold the power button until the reader starts."
+            "It starts from now on; hold {} while the reader starts to switch to the other \
+             firmware.",
+            xwa_flash::dualboot::button(installed.model)
         );
+    }
+    if !installed.restarts {
+        println!("{UNPLUG}");
+    }
+    Ok(())
+}
+
+/// What `--first` or `--second` names: `None` to keep the slot's firmware.
+fn slot_source(spec: &str) -> Result<Option<xwa_flash::device::Source>, Box<dyn Error>> {
+    use xwa_flash::device::Source;
+    use xwa_flash::release::Project;
+    if spec.eq_ignore_ascii_case("keep") {
+        return Ok(None);
+    }
+    let (id, tag) = match spec.split_once('@') {
+        Some((id, tag)) => (id, Some(tag)),
+        None => (spec, None),
+    };
+    if let Some(project) = Project::find(id) {
+        let r = choose_release(project, tag)?;
+        println!("{} {} ({})", project.name, r.tag, r.date());
+        return Ok(Some(Source::Release(project, r)));
+    }
+    let path = Path::new(spec);
+    if path.is_file() {
+        return Ok(Some(firmware_file(path)?));
+    }
+    Err(format!(
+        "{spec} is neither `keep`, a firmware project ({}) nor a firmware file",
+        xwa_flash::release::PROJECTS
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+    .into())
+}
+
+fn dual_boot(action: DualBootAction) -> CliResult {
+    use xwa_flash::device::{self, Restored};
+    use xwa_flash::dualboot;
+
+    match action {
+        DualBootAction::Status { port } => {
+            let port = choose_port(port.as_deref())?;
+            let reader = device::inspect(&port)?;
+            println!("{} on {}", reader.model.name(), port.name);
+            let button = dualboot::button(reader.model);
+            if !reader.can_dual_boot() {
+                println!("Dual boot: works only on the X4 and X4 Pro");
+            } else {
+                println!("Dual boot: {}", reader.bootloader.describe());
+                if reader.bootloader.is_dual() && !reader.has_current_dual() {
+                    println!(
+                        "  (`xwa-tool dual-boot install --first keep --second keep` puts this \
+                         version's bootloader on, which switches firmware with {button} held)"
+                    );
+                }
+            }
+            for (i, slot) in reader.slots.iter().enumerate() {
+                let note = match reader.bootloader {
+                    dualboot::Bootloader::X4boot if i == 0 => " (starts)".into(),
+                    dualboot::Bootloader::X4boot => format!(" (starts with {button} held)"),
+                    dualboot::Bootloader::Dual if i != reader.booting => {
+                        format!(" (hold {button} as it starts to switch to it)")
+                    }
+                    dualboot::Bootloader::OtherDual => String::new(),
+                    _ if i == reader.booting => " (starts)".into(),
+                    _ => String::new(),
+                };
+                println!("Slot {}: {}{note}", i + 1, slot.label());
+            }
+            if let Some(path) = reader.kept_bootloader() {
+                println!("Its own bootloader is kept in {}", path.display());
+            }
+        }
+        DualBootAction::Install {
+            first,
+            second,
+            port,
+        } => {
+            let sources = [slot_source(&first)?, slot_source(&second)?];
+            let port = choose_port(port.as_deref())?;
+            let mut progress = Progress::new();
+            let done = device::install_dual(&port, &sources, &mut |stage| {
+                show_stage(&mut progress, stage);
+                true
+            })?;
+            progress.clear();
+            println!("Dual boot is on.");
+            println!("Slot 1 (starts): {}", done.slots[0].label());
+            println!("Slot 2: {}", done.slots[1].label());
+            println!(
+                "Hold {} while the reader starts to switch to the other firmware; it then \
+                 starts each time, until you switch back.",
+                dualboot::button(done.model)
+            );
+            if let Some(path) = done.kept {
+                println!("The reader's own bootloader is kept in {}", path.display());
+            }
+            println!(
+                "Firmware that updates itself over Wi-Fi writes over the other slot's \
+                 firmware; update each with `xwa-tool flash --slot` instead."
+            );
+            if !done.restarts {
+                println!("{UNPLUG}");
+            }
+        }
+        DualBootAction::Remove {
+            keep,
+            bootloader,
+            port,
+        } => {
+            let file = match &bootloader {
+                // Checked against the reader once it is connected.
+                Some(path) => Some(std::fs::read(path)?),
+                None => None,
+            };
+            let port = choose_port(port.as_deref())?;
+            let mut progress = Progress::new();
+            let done = device::remove_dual(&port, keep as usize - 1, file.as_deref(), &mut |s| {
+                show_stage(&mut progress, s);
+                true
+            })?;
+            progress.clear();
+            println!("Dual boot is off; the reader starts {}.", done.kept.label());
+            match done.bootloader {
+                Restored::Own(path) => {
+                    println!("Its own bootloader is back on (from {}).", path.display())
+                }
+                Restored::File => println!("The bootloader from the file is on."),
+                Restored::Plain => {
+                    println!("ESP-IDF's bootloader is on (its own was not kept on this computer).")
+                }
+            }
+            if !done.restarts {
+                println!("{UNPLUG}");
+            }
+        }
     }
     Ok(())
 }

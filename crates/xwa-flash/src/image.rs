@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{Chip, Error, Result};
 
-const MAGIC: u8 = 0xE9;
+pub(crate) const MAGIC: u8 = 0xE9;
 /// The image header, before the first segment.
 const HEADER: usize = 24;
 /// A segment's header: its load address and length.

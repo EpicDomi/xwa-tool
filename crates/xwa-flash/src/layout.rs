@@ -131,6 +131,7 @@ pub fn identify(table: &[Partition]) -> Result<Layout> {
 
 /// ESP-IDF's `esp_ota_img_states_t`.
 const STATE_NEW: u32 = 0;
+const STATE_VALID: u32 = 2;
 const STATE_INVALID: u32 = 3;
 const STATE_ABORTED: u32 = 4;
 const BLANK: u32 = 0xFFFF_FFFF;
@@ -208,18 +209,58 @@ impl Ota {
     /// (the firmware confirms itself when it starts; a bootloader with
     /// rollback goes back to this slot if it does not).
     pub fn switch(&self, data: &[u8], otadata: u32) -> (u32, Vec<u8>) {
-        let target = self.inactive() as u32;
+        self.entry(data, otadata, self.inactive(), STATE_NEW)
+    }
+
+    /// The OTA data sector to write, and where, to boot `slot`, marked
+    /// `state`; `None` when the OTA data already boots it.
+    pub fn select(
+        &self,
+        data: &[u8],
+        otadata: u32,
+        slot: usize,
+        state: State,
+    ) -> Option<(u32, Vec<u8>)> {
+        (self.active != slot).then(|| self.entry(data, otadata, slot, state as u32))
+    }
+
+    pub(crate) fn entry(
+        &self,
+        data: &[u8],
+        otadata: u32,
+        slot: usize,
+        state: u32,
+    ) -> (u32, Vec<u8>) {
+        // The smallest sequence number above the active one that selects
+        // the slot.
         let mut seq = self.seq + 1;
-        while (seq - 1) % 2 != target {
+        while (seq - 1) % 2 != slot as u32 {
             seq += 1;
         }
         let sector = self.sector.map_or(0, |s| 1 - s);
         let mut out = data[sector * SECTOR..(sector + 1) * SECTOR].to_vec();
         out[0..4].copy_from_slice(&seq.to_le_bytes());
-        out[24..28].copy_from_slice(&STATE_NEW.to_le_bytes());
+        out[24..28].copy_from_slice(&state.to_le_bytes());
         out[28..32].copy_from_slice(&seq_crc(seq).to_le_bytes());
         (otadata + (sector * SECTOR) as u32, out)
     }
+}
+
+/// How an OTA data entry marks the firmware it selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// Just installed: the firmware confirms itself when it starts.
+    New = STATE_NEW as isize,
+    /// Known to work, as a dual bootloader marks the slot it starts.
+    Valid = STATE_VALID as isize,
+}
+
+/// `data`, the OTA data at `otadata`, with `sector` written at `at`.
+pub fn apply(data: &[u8], otadata: u32, (at, sector): &(u32, Vec<u8>)) -> Vec<u8> {
+    let mut out = data.to_vec();
+    let from = (at - otadata) as usize;
+    out[from..from + sector.len()].copy_from_slice(sector);
+    out
 }
 
 #[cfg(test)]

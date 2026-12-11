@@ -1,0 +1,6 @@
+# Settings shared by every bootloader here; each reader's are in
+# <reader>.defaults (x4, x4pro), chosen by XWA_READER (see build.sh).
+CONFIG_PARTITION_TABLE_CUSTOM=y
+# The same source always builds the same bytes, so CI can check the
+# committed images against it.
+CONFIG_APP_REPRODUCIBLE_BUILD=y

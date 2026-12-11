@@ -2,14 +2,16 @@
 //! and CPR-vCodex browser flashers do: the reader's partition table must be
 //! one of the known Xteink layouts, the firmware goes into the app slot not
 //! in use and is verified there, and only then is the OTA data switched to
-//! boot it. The bootloader, partition table, settings (NVS) and the SD card
-//! are never touched, and the firmware in the other slot stays as it was.
+//! boot it. The partition table, settings (NVS) and the SD card are never
+//! touched, the firmware in the other slot stays as it was, and so does the
+//! bootloader, except to turn [`dualboot`] on or off.
 //!
 //! [`image`] checks a firmware file, [`layout`] the reader's partitions and
-//! OTA data, [`release`] finds firmware in GitHub releases, and [`device`]
-//! talks to the reader.
+//! OTA data, [`release`] finds firmware in GitHub releases, [`dualboot`]
+//! plans dual boot on the X4, and [`device`] talks to the reader.
 
 pub mod device;
+pub mod dualboot;
 pub mod image;
 pub mod layout;
 pub mod release;
@@ -88,6 +90,18 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("cancelled")]
     Cancelled,
+    /// The reader has dual boot, and firmware must go into a slot chosen:
+    /// what is in each slot.
+    #[error(
+        "the reader has dual boot (two firmwares): choose which slot the firmware goes into, \
+         1 (starts normally) or 2 (starts with a button held)"
+    )]
+    ChooseSlot([String; 2]),
+    #[error(
+        "a slot can be chosen only when the reader has dual boot; without it, firmware goes \
+         into the slot not in use"
+    )]
+    NoDualBoot,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
