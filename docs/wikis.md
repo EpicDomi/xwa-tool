@@ -78,3 +78,20 @@ Fandom's pages are from MediaWiki's older parser, with extensions of its own:
 
 ## Measured
 
+The Dune Wiki (`dune.fandom.com`), downloaded whole on 22 December 2026:
+
+| | |
+|---|---|
+| Listed by the wiki | 5,176 articles, 7,042 pictures (not all of them in articles) |
+| In the ZIM | 5,174 pages, 1,414 redirects, 6,318 pictures; none failed |
+| Download | 30 minutes, 0.35 s a page |
+| ZIM | 434 MB (454 MB estimated) |
+| Archive for the X4 Pro | 221 MB, of which text 3.4 MB; made in 55 seconds |
+| Archive for the X4 | 222 MB |
+| Links between articles | 101,310 |
+
+The app's estimates come from these: 6 KB a page, 60 KB for each picture the
+wiki has, and 0.45 s a page, which leaves some room for slower lines.
+
+libzim, the library Kiwix's apps read ZIM files with, passes the file in its
+integrity check, and finds its pages by title.
