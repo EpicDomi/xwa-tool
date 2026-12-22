@@ -567,6 +567,28 @@ fn fan_wikis_are_found_on_their_own_sites() {
 }
 
 #[test]
+fn a_wiki_without_all_its_pictures_can_get_them_later() {
+    let mut app = app(Model::X4Pro);
+    app.book = Some(crate::library::site_book(&dune(), true));
+    app.site = Some(dune());
+    app.screen = Screen::Book;
+    let _ = app.update(Message::Download);
+    let run = run_of(&app, 0);
+    let server = "static.wikia.nocookie.net (answer 403)".to_string();
+    let _ = app.update(Message::PicturesMissing(run, 3204, server));
+    let zim = PathBuf::from("/home/reader/dune.zim");
+    let _ = app.update(Message::Downloading(run, Event::Done(Ok(zim.clone()))));
+    assert_eq!(app.screen, Screen::Book, "it says so before converting");
+    assert_eq!(app.zim, Some(zim), "though it can be converted as it is");
+    let rows = titles(&app);
+    assert!(rows.contains(&"Convert".into()));
+    assert!(rows.contains(&"Get the missing pictures".into()));
+    let _ = app.update(Message::ResumeDownload(app.book.clone().unwrap().id));
+    assert_ne!(run_of(&app, 0), run);
+    assert_eq!(app.downloads.items[0].missing, None);
+}
+
+#[test]
 fn any_wiki_is_found_by_its_address() {
     use crate::app::Lookup;
     use crate::library::Wiki;
@@ -1371,6 +1393,10 @@ fn screens() {
             run: 1,
         };
         snap(&a, &dir, &format!("{tag}-fan-downloading"));
+        a.downloads.items[0].state = Fetch::Done(PathBuf::from("/home/reader/Downloads/dune.zim"));
+        a.downloads.items[0].missing =
+            Some((3204, "static.wikia.nocookie.net (answer 403)".into()));
+        snap(&a, &dir, &format!("{tag}-fan-missing"));
 
         let mut a = app(model);
         with_library(&mut a);

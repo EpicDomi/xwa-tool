@@ -695,6 +695,14 @@ fn download_wiki(address: &str, pictures: bool, info: bool, dir: &Path) -> CliRe
             saved.pages_failed, saved.pictures_failed
         );
     }
+    if saved.pictures_missing > 0 {
+        println!(
+            "  {} pictures are missing: {} would not send them. Run this again later to \
+             add them; nothing else is downloaded again.",
+            saved.pictures_missing,
+            saved.refused_by.as_deref().unwrap_or("the server")
+        );
+    }
     Ok(())
 }
 

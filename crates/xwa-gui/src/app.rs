@@ -799,6 +799,9 @@ pub enum Message {
     Download,
     /// From the worker of a download's run.
     Downloading(u64, Event<PathBuf>),
+    /// The download is done but for these pictures, which this server
+    /// would not send.
+    PicturesMissing(u64, u64, String),
     PauseDownload(String),
     ResumeDownload(String),
     RemoveDownload(String),
@@ -2457,6 +2460,11 @@ impl App {
                     job.progress(p);
                 }
             }
+            Message::PicturesMissing(run, n, server) => {
+                if let Some(d) = self.downloads.by_run(run) {
+                    d.missing = Some((n, server));
+                }
+            }
             Message::Downloading(run, Event::Done(result)) => {
                 self.downloads.stopped(run);
                 let Some(d) = self.downloads.by_run(run) else {
@@ -2465,6 +2473,7 @@ impl App {
                 let watching = self.screen == Screen::Downloads
                     || (self.screen == Screen::Book
                         && self.book.as_ref().is_some_and(|b| b.id == d.book.id));
+                let whole = d.missing.is_none();
                 let mut finished = None;
                 d.state = match result {
                     Ok(path) => {
@@ -2483,7 +2492,7 @@ impl App {
                 if self.conversion.running() {
                     return next;
                 }
-                if watching {
+                if watching && whole {
                     // Someone watching it finish goes on to converting it.
                     let convert = self.update(Message::ZimChosen(Some(path)));
                     return Task::batch([next, convert]);
@@ -3250,6 +3259,9 @@ impl App {
         let worker = async move {
             let (tx, rx) = iced::futures::channel::mpsc::unbounded();
             std::thread::spawn(move || {
+                let tell = |e| {
+                    let _ = tx.unbounded_send(Message::Downloading(run, e));
+                };
                 let mut throttle = Throttle::default();
                 let mut rate = Rate::default();
                 if let Some(site) = site {
@@ -3258,11 +3270,20 @@ impl App {
                     };
                     let result = xwa_wiki::download(&site, options, &dir, &mut |p| {
                         if throttle.due(p.stage as usize) {
-                            let _ = tx.unbounded_send(Event::Progress(wiki_progress(&p)));
+                            tell(Event::Progress(wiki_progress(&p)));
                         }
                         !cancel.load(Ordering::Relaxed)
                     });
-                    let _ = tx.unbounded_send(Event::Done(
+                    if let Ok(s) = &result
+                        && s.pictures_missing > 0
+                    {
+                        let _ = tx.unbounded_send(Message::PicturesMissing(
+                            run,
+                            s.pictures_missing,
+                            s.refused_by.clone().unwrap_or_default(),
+                        ));
+                    }
+                    tell(Event::Done(
                         result.map(|s| s.path).map_err(|e| e.to_string()),
                     ));
                     return;
@@ -3282,16 +3303,14 @@ impl App {
                             left: None,
                         },
                     };
-                    let _ = tx.unbounded_send(Event::Progress(progress));
+                    tell(Event::Progress(progress));
                     !cancel.load(Ordering::Relaxed)
                 });
-                let _ = tx.unbounded_send(Event::Done(result.map_err(|e| e.to_string())));
+                tell(Event::Done(result.map_err(|e| e.to_string())));
             });
             rx
         };
-        Task::run(iced::futures::stream::once(worker).flatten(), move |e| {
-            Message::Downloading(run, e)
-        })
+        Task::stream(iced::futures::stream::once(worker).flatten())
     }
 
     // -----------------------------------------------------------------------

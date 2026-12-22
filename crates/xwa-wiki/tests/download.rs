@@ -256,6 +256,103 @@ fn a_stopped_download_carries_on() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A page with twenty pictures, and one with none.
+fn many_pictures(path: &str, origin: &str) -> Option<(u16, String, Vec<u8>)> {
+    if path.contains("siteinfo") {
+        return Some(siteinfo(origin));
+    }
+    if path.contains("generator=allpages") {
+        return Some(json(
+            r#"{"query":{"pages":[{"pageid":1,"title":"Dune Wiki","lastrevid":1,"length":9},
+            {"pageid":2,"title":"Zed","lastrevid":2,"length":9}]}}"#
+                .into(),
+        ));
+    }
+    if path.contains("action=query") {
+        return Some(json(r#"{"query":{"allpages":[]}}"#.into()));
+    }
+    let text = if path.contains("pageid=1&") {
+        (0..20)
+            .map(|i| format!(r#"<img src="/images/{i}.png" width="300">"#))
+            .collect()
+    } else if path.contains("pageid=2&") {
+        "<p>Text</p>".to_string()
+    } else {
+        return None;
+    };
+    Some(json(format!(
+        r#"{{"parse":{{"text":{}}}}}"#,
+        serde_json::Value::from(text)
+    )))
+}
+
+#[test]
+fn pictures_refused_do_not_stop_the_text() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    xwa_wiki::REST_MS.store(20, Ordering::Relaxed);
+    let (sent, open) = (
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (s, o) = (sent.clone(), open.clone());
+    // Sends five pictures, then no more.
+    let wiki = Wiki::start(move |path, _, origin| {
+        if let Some(r) = many_pictures(path, origin) {
+            return r;
+        }
+        if path.contains("/images/") {
+            if o.load(Ordering::Relaxed) || s.fetch_add(1, Ordering::Relaxed) < 5 {
+                return (200, String::new(), PNG.to_vec());
+            }
+            return (403, String::new(), Vec::new());
+        }
+        (404, String::new(), Vec::new())
+    });
+    let site = Site::find(&wiki.origin).unwrap();
+    let dir = folder("refused");
+    let options = Options { pictures: true };
+    let saved = download(&site, options, &dir, &mut |_| true).unwrap();
+    assert_eq!((saved.pages, saved.pictures), (2, 5));
+    assert_eq!((saved.pictures_missing, saved.pictures_failed), (15, 0));
+    assert!(saved.refused_by.unwrap().contains("403"));
+    assert!(wiki.times("/images/") <= 25, "it does not go on asking");
+
+    // Another day it sends them: only those are asked for.
+    open.store(true, Ordering::Relaxed);
+    let (pages, pictures) = (wiki.times("action=parse"), wiki.times("/images/"));
+    let saved = download(&site, options, &dir, &mut |_| true).unwrap();
+    assert_eq!((saved.pictures, saved.pictures_missing), (20, 0));
+    assert_eq!(wiki.times("action=parse"), pages);
+    assert_eq!(wiki.times("/images/") - pictures, 15);
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "the part is gone"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_picture_that_cannot_be_had_is_let_go() {
+    let wiki = Wiki::start(|path, _, origin| {
+        if let Some(r) = many_pictures(path, origin) {
+            return r;
+        }
+        match path {
+            "/images/7.png" => (403, String::new(), Vec::new()),
+            p if p.contains("/images/") => (200, String::new(), PNG.to_vec()),
+            _ => (404, String::new(), Vec::new()),
+        }
+    });
+    let site = Site::find(&wiki.origin).unwrap();
+    let dir = folder("one");
+    let saved = download(&site, Options { pictures: true }, &dir, &mut |_| true).unwrap();
+    assert_eq!((saved.pictures, saved.pictures_failed), (19, 1));
+    assert_eq!((saved.pictures_missing, saved.refused_by), (0, None));
+    assert_eq!(wiki.times("/images/7.png"), 3);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_download_can_be_cancelled() {
     let wiki = Wiki::start(|path, before, origin| {

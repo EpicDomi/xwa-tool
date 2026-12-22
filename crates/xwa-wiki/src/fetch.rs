@@ -18,6 +18,16 @@ use crate::{Error, Options, Progress, Result, Saved, Site, Stage, pack};
 /// requests; where they do not, they are asked for more gently.
 const PICTURE_WORKERS: usize = 4;
 const SAME_HOST_WORKERS: usize = 2;
+/// The least time between pictures from a server made for them: eight a
+/// second at most, whatever the line could take.
+const PICTURE_GAP: Duration = Duration::from_millis(125);
+/// After this many pictures in a row are refused by a server that sent some
+/// before, it has had enough of us: it is left alone for a while, and then
+/// asked for one a second.
+const REFUSALS: u32 = 8;
+const SLOW_GAP: Duration = Duration::from_secs(1);
+/// How long that while is, in milliseconds (tests do not wait so long).
+pub static REST_MS: AtomicU64 = AtomicU64::new(60_000);
 /// After this many failures in a row, something is wrong with more than
 /// the pages.
 const GIVE_UP_AFTER: u64 = 25;
@@ -74,12 +84,15 @@ pub fn download(
     if contents.pages.is_empty() {
         return Err(Error::Format("it lists no pages".into()));
     }
-    let failed = get(&net, site, options, &pace, &contents, &mut store, progress)?;
+    let got = get(&net, site, options, &pace, &contents, &mut store, progress)?;
     let saved = pack::pack(
-        &net, site, options, &date, &contents, &mut store, &dest, failed, progress,
+        &net, site, options, &date, &contents, &mut store, &dest, got, progress,
     )?;
     drop(store);
-    std::fs::remove_file(&part)?;
+    // Kept while there are pictures still to be had.
+    if saved.pictures_missing == 0 {
+        std::fs::remove_file(&part)?;
+    }
     Ok(saved)
 }
 
@@ -253,6 +266,14 @@ struct Queue {
     waiting: VecDeque<Want>,
     /// The width each has been asked for at.
     asked: HashMap<String, u32>,
+    /// How often each has been refused.
+    refused: HashMap<String, u32>,
+    /// How the picture server has been answering.
+    in_a_row: u32,
+    answered: bool,
+    slowed: bool,
+    /// The server that sends no more pictures, and its answer.
+    given_up: Option<String>,
     /// No more will come.
     closed: bool,
 }
@@ -287,7 +308,9 @@ impl Shared<'_> {
                 }
                 continue;
             }
-            q.waiting.push_back(w.clone());
+            if q.given_up.is_none() {
+                q.waiting.push_back(w.clone());
+            }
         }
         self.more.notify_all();
     }
@@ -303,8 +326,18 @@ impl Shared<'_> {
     }
 }
 
-/// Gets every page and picture not in the store yet. Returns the titles of
-/// the pages the wiki could not give, and how many pictures it could not.
+/// What could not be got.
+#[derive(Default)]
+pub(crate) struct Lacking {
+    /// The titles of the pages the wiki could not give.
+    pub pages: HashSet<String>,
+    pub pictures: u64,
+    /// The pictures a server would not send this time.
+    pub refused: u64,
+    pub refused_by: Option<String>,
+}
+
+/// Gets every page and picture not in the store yet.
 fn get(
     net: &Net,
     site: &Site,
@@ -313,7 +346,7 @@ fn get(
     contents: &Contents,
     store: &mut Store,
     progress: &mut dyn FnMut(Progress) -> bool,
-) -> Result<(HashSet<String>, u64)> {
+) -> Result<Lacking> {
     let total = contents.pages.len() as u64;
     let todo: Vec<&Listed> = contents
         .pages
@@ -354,6 +387,7 @@ fn get(
     let started = Instant::now();
     // Which server the pictures come from shows with the first of them.
     let own_pace = site.pace();
+    let picture_pace = Pace::new(PICTURE_GAP);
     let failed = std::thread::scope(|s| {
         let pages = s.spawn(|| {
             let r = get_pages(net, site, options, pace, &todo, &shared);
@@ -368,9 +402,9 @@ fn get(
         });
         let workers: Vec<_> = (0..PICTURE_WORKERS)
             .map(|i| {
-                let (shared, own_pace) = (&shared, &own_pace);
+                let (shared, paces) = (&shared, (&own_pace, &picture_pace));
                 s.spawn(move || {
-                    if let Err(e) = get_pictures(net, site, i, own_pace, shared) {
+                    if let Err(e) = get_pictures(net, site, i, paces, shared) {
                         shared.fail(net, e);
                     }
                 })
@@ -410,7 +444,19 @@ fn get(
     if failed.len() as u64 > (total / FEW).max(3) {
         return Err(Error::Incomplete(failed.len() as u64));
     }
-    Ok((failed, shared.pictures_failed.into_inner()))
+    let queue = shared.queue.into_inner().unwrap_or_else(|e| e.into_inner());
+    let store = shared.store.into_inner().unwrap_or_else(|e| e.into_inner());
+    let refused = queue
+        .asked
+        .keys()
+        .filter(|k| !store.pictures.contains_key(*k))
+        .count() as u64;
+    Ok(Lacking {
+        pages: failed,
+        pictures: shared.pictures_failed.into_inner(),
+        refused,
+        refused_by: queue.given_up,
+    })
 }
 
 fn get_pages(
@@ -480,10 +526,16 @@ fn get_page(
     Ok(())
 }
 
-/// One of several workers that get the pictures waiting.
-fn get_pictures(net: &Net, site: &Site, n: usize, own: &Pace, shared: &Shared) -> Result<()> {
-    let free = Pace::new(Duration::ZERO);
-    let mut in_a_row = 0;
+/// One of several workers that get the pictures waiting. A server that will
+/// not send them does not stop the pages: the pictures it withholds are
+/// left for another time.
+fn get_pictures(
+    net: &Net,
+    site: &Site,
+    n: usize,
+    (own, theirs): (&Pace, &Pace),
+    shared: &Shared,
+) -> Result<()> {
     loop {
         let w = {
             let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -491,11 +543,18 @@ fn get_pictures(net: &Net, site: &Site, n: usize, own: &Pace, shared: &Shared) -
                 if net.stop.load(Ordering::Relaxed) {
                     return Err(Error::Cancelled);
                 }
-                // The wiki's own server gets fewer requests at a time.
-                let ours = q
-                    .waiting
-                    .front()
-                    .is_some_and(|w| n < SAME_HOST_WORKERS || host(&w.url) != site.host());
+                if q.given_up.is_some() {
+                    return Ok(());
+                }
+                // The wiki's own server gets fewer requests at a time, and
+                // so does one that has had enough.
+                let ours = q.waiting.front().is_some_and(|w| {
+                    if q.slowed {
+                        n == 0
+                    } else {
+                        n < SAME_HOST_WORKERS || host(&w.url) != site.host()
+                    }
+                });
                 if ours && let Some(w) = q.waiting.pop_front() {
                     break w;
                 }
@@ -512,34 +571,34 @@ fn get_pictures(net: &Net, site: &Site, n: usize, own: &Pace, shared: &Shared) -
         let pace = if host(&w.url) == site.host() {
             own
         } else {
-            &free
+            theirs
         };
-        let data = match net.get_patiently(&w.url, pace) {
+        let (data, answer) = match net.get_patiently(&w.url, pace) {
             Ok(r) if r.status == 200 && pack::picture_type(&r.body).is_some() => {
-                in_a_row = 0;
-                r.body
+                (Some(r.body), String::new())
             }
             // Not there, or not a picture that can be shown.
             Ok(r) if matches!(r.status, 200 | 404 | 410) => {
-                in_a_row = 0;
+                shared.pictures_failed.fetch_add(1, Ordering::Relaxed);
+                (Some(Vec::new()), String::new())
+            }
+            Err(e @ Error::Cancelled) => return Err(e),
+            Ok(r) => (None, format!("answer {}", r.status)),
+            Err(e) => (None, e.to_string()),
+        };
+        let data = match data {
+            Some(data) => data,
+            None if refused(&w, &answer, pace, shared) => {
                 shared.pictures_failed.fetch_add(1, Ordering::Relaxed);
                 Vec::new()
             }
-            Err(e @ Error::Cancelled) => return Err(e),
-            r => {
-                in_a_row += 1;
-                shared.pictures_failed.fetch_add(1, Ordering::Relaxed);
-                if in_a_row >= GIVE_UP_AFTER {
-                    return Err(match r {
-                        Err(e) => e,
-                        Ok(_) => Error::Refused(host(&w.url).to_string()),
-                    });
-                }
-                // Not kept as missing: the next start tries it again.
-                shared.pictures.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
+            None => continue,
         };
+        if !data.is_empty() {
+            let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.in_a_row = 0;
+            q.answered = true;
+        }
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
         // A smaller copy got before is better than none.
         if !(data.is_empty() && store.pictures.contains_key(&w.key)) {
@@ -548,4 +607,37 @@ fn get_pictures(net: &Net, site: &Site, n: usize, own: &Pace, shared: &Shared) -
         drop(store);
         shared.pictures.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// A picture was refused: it is asked for once more, later. When a server
+/// refuses one after another, it is given a rest and then asked slowly; if
+/// it still refuses, or never sent any, no more are asked for this time.
+/// True for one refused time and again by a server that sends others: it is
+/// that picture that cannot be had.
+fn refused(w: &Want, answer: &str, pace: &Pace, shared: &Shared) -> bool {
+    let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+    if q.given_up.is_some() {
+        return false;
+    }
+    let times = q.refused.entry(w.key.clone()).or_default();
+    *times += 1;
+    if *times >= 3 && q.answered {
+        return true;
+    }
+    q.waiting.push_back(w.clone());
+    q.in_a_row += 1;
+    if q.in_a_row < REFUSALS {
+        return false;
+    }
+    q.in_a_row = 0;
+    if q.answered && !q.slowed {
+        q.slowed = true;
+        pace.slow_to(SLOW_GAP);
+        pace.hold(Duration::from_millis(REST_MS.load(Ordering::Relaxed)));
+    } else {
+        q.given_up = Some(format!("{} ({answer})", host(&w.url)));
+        q.waiting.clear();
+        shared.more.notify_all();
+    }
+    false
 }

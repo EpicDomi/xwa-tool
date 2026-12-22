@@ -18,15 +18,19 @@ programs.
   address. It never passes for a browser.
 - **One page at a time.** The next page is asked for when the one before has
   come, as MediaWiki's [etiquette](https://www.mediawiki.org/wiki/API:Etiquette)
-  asks. Pictures come alongside, four at a time from a server made for them
-  (Fandom's, a CDN), or two at a time from the wiki's own.
+  asks. Pictures come alongside, from a server made for them (Fandom's, a CDN)
+  at eight a second at most, or two at a time from the wiki's own.
 - **It waits when told to**: after a "too many requests" or a server error,
   for as long as the server says, and when the wiki's databases are behind
   (`maxlag`).
 - **It keeps to `robots.txt`**: a site that asks programs not to use its API
   is not downloaded, and a `Crawl-delay` is kept.
 - **It takes no for an answer.** A site that answers with "forbidden", or a
-  test for people, is left alone.
+  test for people, is left alone. A picture server that starts to refuse
+  partway has likely had too many requests at once: it is left alone for a
+  minute, then asked for one picture a second, and not at all if it still
+  refuses. The text goes on without it, and the pictures it withheld can be
+  got another day; nothing else is downloaded again.
 
 What a site's terms of use say about copies made by programs is between it
 and whoever makes one. The licence its writers chose is shown before a

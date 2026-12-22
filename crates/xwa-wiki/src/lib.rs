@@ -24,6 +24,8 @@ mod store;
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[doc(hidden)]
+pub use fetch::REST_MS;
 pub use fetch::download;
 pub use site::Site;
 
@@ -98,5 +100,11 @@ pub struct Saved {
     /// Pages the wiki could not give.
     pub pages_failed: u64,
     pub pictures: u64,
+    /// Pictures the server does not have.
     pub pictures_failed: u64,
+    /// Pictures it would not send this time. What was downloaded is kept,
+    /// so downloading again gets only these.
+    pub pictures_missing: u64,
+    /// Which server that was, and its answer.
+    pub refused_by: Option<String>,
 }

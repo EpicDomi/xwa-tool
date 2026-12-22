@@ -30,6 +30,9 @@ pub struct Download {
     pub book: Book,
     /// The wiki's own site, for one that is not in the library.
     pub site: Option<xwa_wiki::Site>,
+    /// How many pictures its server would not send, and which that was:
+    /// they can be asked for again, without the rest.
+    pub missing: Option<(u64, String)>,
     pub state: Fetch,
     /// The folder it is saved in, from its first start: a paused download
     /// carries on there.
@@ -145,13 +148,16 @@ impl Queue {
     pub fn add(&mut self, book: Book, site: Option<xwa_wiki::Site>) {
         match self.items.iter_mut().find(|d| d.id() == book.id) {
             Some(d) => {
-                if matches!(d.state, Fetch::Paused { .. } | Fetch::Failed(_)) {
+                if matches!(d.state, Fetch::Paused { .. } | Fetch::Failed(_))
+                    || (matches!(d.state, Fetch::Done(_)) && d.missing.is_some())
+                {
                     d.state = Fetch::Waiting;
                 }
             }
             None => self.items.push(Download {
                 book,
                 site,
+                missing: None,
                 state: Fetch::Waiting,
                 dir: None,
             }),
@@ -169,6 +175,7 @@ impl Queue {
             .iter_mut()
             .find(|d| matches!(d.state, Fetch::Waiting))?;
         self.runs += 1;
+        d.missing = None;
         let dir = d.dir.get_or_insert(dir).clone();
         d.state = Fetch::Running {
             job,
@@ -198,7 +205,7 @@ impl Queue {
                     self.leaving.push((*run, part));
                 }
             }
-            Fetch::Done(_) => {}
+            Fetch::Done(_) if d.missing.is_none() => {}
             _ => {
                 if let Some(part) = part {
                     let _ = std::fs::remove_file(part);

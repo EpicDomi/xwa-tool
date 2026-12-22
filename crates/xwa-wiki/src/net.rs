@@ -44,14 +44,14 @@ pub struct Reply {
 
 /// A pace to keep: no request sooner than `gap` after the one before.
 pub struct Pace {
-    gap: Duration,
+    gap: Mutex<Duration>,
     next: Mutex<Instant>,
 }
 
 impl Pace {
     pub fn new(gap: Duration) -> Self {
         Self {
-            gap,
+            gap: Mutex::new(gap),
             next: Mutex::new(Instant::now()),
         }
     }
@@ -59,14 +59,21 @@ impl Pace {
     /// How long to wait before the next request, whose turn this takes.
     fn turn(&self) -> Duration {
         let now = Instant::now();
+        let gap = *self.gap.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let at = (*next).max(now);
-        *next = at + self.gap;
+        *next = at + gap;
         at - now
     }
 
+    /// From now on, at least `gap` between requests.
+    pub fn slow_to(&self, gap: Duration) {
+        let mut g = self.gap.lock().unwrap_or_else(|e| e.into_inner());
+        *g = (*g).max(gap);
+    }
+
     /// No request before `wait` is over.
-    fn hold(&self, wait: Duration) {
+    pub fn hold(&self, wait: Duration) {
         let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
         *next = (*next).max(Instant::now() + wait);
     }

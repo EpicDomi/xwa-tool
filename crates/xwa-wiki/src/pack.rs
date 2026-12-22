@@ -7,7 +7,7 @@ use md5::{Digest, Md5};
 use rayon::prelude::*;
 use xwa_zim::writer::{Kind, ZimWriter};
 
-use crate::fetch::Contents;
+use crate::fetch::{Contents, Lacking};
 use crate::html::{self, Around, escape, relative};
 use crate::net::Net;
 use crate::site::language_code;
@@ -67,15 +67,14 @@ pub(crate) fn pack(
     contents: &Contents,
     store: &mut Store,
     dest: &Path,
-    failed: (HashSet<String>, u64),
+    lacking: Lacking,
     progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<Saved> {
-    let (failed_pages, pictures_failed) = failed;
     let path_of = |title: &str| title.replace(' ', "_");
     let pages: Vec<_> = contents
         .pages
         .iter()
-        .filter(|p| !failed_pages.contains(&p.title))
+        .filter(|p| !lacking.pages.contains(&p.title))
         .collect();
     let mut paths: HashSet<String> = pages.iter().map(|p| path_of(&p.title)).collect();
     paths.extend(contents.redirects.iter().map(|r| path_of(&r.title)));
@@ -194,9 +193,11 @@ pub(crate) fn pack(
         path: dest.to_path_buf(),
         size,
         pages: pages.len() as u64,
-        pages_failed: failed_pages.len() as u64,
+        pages_failed: lacking.pages.len() as u64,
         pictures: pictures.len() as u64,
-        pictures_failed,
+        pictures_failed: lacking.pictures,
+        pictures_missing: lacking.refused,
+        refused_by: lacking.refused_by,
     })
 }
 

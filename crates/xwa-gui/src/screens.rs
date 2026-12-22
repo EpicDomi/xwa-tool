@@ -733,7 +733,7 @@ impl App {
             back: true,
             top: SUMMARY_TOP,
             bottom: if self.book_note().is_some() {
-                96.0
+                120.0
             } else {
                 0.0
             },
@@ -798,12 +798,28 @@ impl App {
                 remove("Delete what was downloaded"),
                 downloads,
             ],
-            Some(Fetch::Done(path)) => vec![
-                Row::new(Kind::Action, "Convert").on_press_maybe(
-                    (!self.conversion.running()).then(|| Message::ZimChosen(Some(path.clone()))),
-                ),
-                downloads,
-            ],
+            Some(Fetch::Done(path)) => {
+                let mut rows =
+                    vec![
+                        Row::new(Kind::Action, "Convert").on_press_maybe(
+                            (!self.conversion.running())
+                                .then(|| Message::ZimChosen(Some(path.clone()))),
+                        ),
+                    ];
+                if self
+                    .downloads
+                    .get(&b.id)
+                    .is_some_and(|d| d.missing.is_some())
+                {
+                    rows.push(
+                        Row::new(Kind::Item, "Get the missing pictures")
+                            .subtitle("Best after an hour or more")
+                            .on_press(Message::ResumeDownload(id())),
+                    );
+                }
+                rows.push(downloads);
+                rows
+            }
             Some(Fetch::Failed(_)) => vec![
                 Row::new(Kind::Action, "Try again").on_press(Message::ResumeDownload(id())),
                 remove("Delete what was downloaded"),
@@ -834,7 +850,16 @@ impl App {
                 "Paused at {}. Resuming carries on from there.",
                 percent(*fraction)
             )),
-            Some(Fetch::Done(path)) => Some(format!("Downloaded to {}", path.display())),
+            Some(Fetch::Done(path)) => {
+                match self.downloads.get(&b.id).and_then(|d| d.missing.as_ref()) {
+                    Some((n, server)) => Some(format!(
+                        "All the text is here, but {} pictures are missing: {server} would \
+                         not send them. You can convert it as it is, and get them later.",
+                        group(*n)
+                    )),
+                    None => Some(format!("Downloaded to {}", path.display())),
+                }
+            }
             Some(Fetch::Failed(e)) => Some(format!("The download stopped: {e}")),
         }
     }
@@ -2392,10 +2417,15 @@ impl App {
                         (!self.conversion.running())
                             .then(|| Message::ZimChosen(Some(path.clone()))),
                     ),
+                Row::new(Kind::Item, "Get the missing pictures")
+                    .on_press_maybe(d.missing.is_some().then(|| Message::ResumeDownload(id()))),
                 Row::new(Kind::Item, "Remove from the list")
                     .subtitle("The file stays in its folder")
                     .on_press(Message::RemoveDownload(id())),
-            ],
+            ]
+            .into_iter()
+            .filter(|r| d.missing.is_some() || !r.title.starts_with("Get the"))
+            .collect(),
             Fetch::Failed(_) => vec![
                 Row::new(Kind::Item, "Try again").on_press(Message::ResumeDownload(id())),
                 remove("Delete what was downloaded"),
