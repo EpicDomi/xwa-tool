@@ -540,7 +540,17 @@ fn convert_inner(
         images: images.then(|| PathTable::from_hashed(image_paths)),
         math: opts.math.then(math::MathEngine::new),
     };
-    let main_article = zim.header().main_page.and_then(follow).map(|(id, _)| id);
+    // Newer ZIMs name their main page by a redirect to it, which is not
+    // among the content followed above.
+    let main_article = zim
+        .header()
+        .main_page
+        .and_then(|e| match zim.entry(e).ok()?.target {
+            Target::Redirect(to) => Some(to),
+            Target::Blob { .. } => Some(e),
+        })
+        .and_then(follow)
+        .map(|(id, _)| id);
     // "On this day": the article for each day, where a Wikipedia has them.
     let days = wiki_code(&zim)
         .and_then(|code| days::titles(&code))

@@ -7,7 +7,7 @@ about 380 KB RAM, no PSRAM) are supported through the compact profile.
 
 ## Layout
 
-- `crates/xwa-zim`: ZIM reader.
+- `crates/xwa-zim`: ZIM reader, and writer (`writer.rs`).
 - `crates/xwa-format`: XWA format reference implementation: content
   encoding, title index, archive writer, reader and verifier.
 - `crates/xwa-convert`: ZIM to XWA conversion (HTML extraction, link
@@ -15,6 +15,15 @@ about 380 KB RAM, no PSRAM) are supported through the compact profile.
 - `crates/xwa-fetch`: Kiwix library catalog (OPDS), downloads (Metalink,
   resume, SHA-256), removable drives and copying to them, and sharper
   diagrams from Wikimedia (`wikimedia.rs`).
+- `crates/xwa-wiki`: downloads wikis that are not in the Kiwix library from
+  their own sites, through MediaWiki's API, as ZIM files: finding the wiki
+  from an address (`site.rs`), `robots.txt` (`robots.rs`), patience and pace
+  (`net.rs`), pages one at a time and their pictures alongside
+  (`fetch.rs`), the `.part` file it resumes from (`store.rs`), and the ZIM
+  (`html.rs` rewrites links and pictures only, `pack.rs`). What a wiki's
+  markup means (Fandom's infoboxes, galleries, tabs) is the converter's
+  business (`xwa-convert/src/html.rs`), so that improving it needs no new
+  download. See `docs/wikis.md`.
 - `crates/xwa-flash`: installs firmware on the e-reader over USB
   (espflash): firmware image checks (`image.rs`), the Xteink partition
   layouts and OTA data (`layout.rs`), GitHub releases and the firmware
@@ -66,6 +75,8 @@ about 380 KB RAM, no PSRAM) are supported through the compact profile.
   weekly and opens an issue (or updates the open one) when the data would
   change; bring the data in by running them and committing it.
 - `docs/format-spec-v0.md`: the format specification.
+- `docs/wikis.md`: how wikis are downloaded from their own sites, and what
+  is asked of those.
 - `docs/dual-boot.md`: how the dual bootloader works, and how it was worked
   out from the X4 Dualbooter's.
 
@@ -86,4 +97,8 @@ about 380 KB RAM, no PSRAM) are supported through the compact profile.
   point `XWA_TOOL_UPLOADS` at a local stand-in server instead. Likewise,
   test the fallback font with stand-in fonts (KaTeX's) and a prepared
   cache, not against Google Fonts.
+- Do not test wiki downloads against real sites from CI: the tests in
+  `crates/xwa-wiki/tests` serve a small wiki of their own. Never have it
+  ask for more than one page at a time, get round a site that turns
+  programs away, or pass for a browser.
 - Do not commit, tag, or push unless the user asks.

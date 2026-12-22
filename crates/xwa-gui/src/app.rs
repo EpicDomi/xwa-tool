@@ -19,7 +19,7 @@ use crate::device::{Finish, Key, Model};
 use crate::downloads::{self, Download, Fetch, Queue, Rate};
 use crate::eink;
 use crate::graphics::{self, Graphics};
-use crate::library::{View, Wiki};
+use crate::library::{self, View, Wiki};
 use crate::prefs::{self, Prefs};
 
 /// Zoom steps, in desktop pixels per screen pixel.
@@ -331,6 +331,17 @@ pub enum Outcome {
     },
     /// What is on the reader, looked at on this port.
     Looked(String, Box<xwa_flash::device::Reader>),
+}
+
+/// Looking for a wiki on its own site.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Lookup {
+    #[default]
+    Idle,
+    /// Asking the site at this address, or of this name.
+    Looking(String),
+    /// Why it was not found.
+    Failed(String),
 }
 
 /// An article laid out in pages, and the page shown.
@@ -779,6 +790,11 @@ pub enum Message {
     LanguageSearch(String),
     Submit,
     OpenBook(Book),
+    /// Look for a wiki on its own site, by its address or name.
+    FindWiki(String),
+    WikiFound(String, Result<Box<xwa_wiki::Site>, String>),
+    /// Whether such a wiki is downloaded with its pictures.
+    ToggleWikiPictures,
     /// Adds the book on screen to the downloads.
     Download,
     /// From the worker of a download's run.
@@ -903,6 +919,9 @@ pub struct App {
     pub search: String,
     pub language_search: String,
     pub book: Option<Book>,
+    /// Where `book` comes from, when that is not the library.
+    pub site: Option<xwa_wiki::Site>,
+    pub lookup: Lookup,
     pub downloads: Queue,
 }
 
@@ -1136,6 +1155,8 @@ impl App {
             books: Vec::new(),
             library_status: None,
             library_failed: false,
+            site: None,
+            lookup: Lookup::Idle,
             search: String::new(),
             language_search: String::new(),
             book: None,
@@ -2336,6 +2357,14 @@ impl App {
                 if wiki != self.prefs.wiki {
                     self.prefs.wiki = wiki;
                     self.prefs.save();
+                    self.lookup = Lookup::Idle;
+                    self.search.clear();
+                    if wiki == Wiki::Fan {
+                        return Task::none();
+                    }
+                    if self.languages.is_empty() {
+                        return self.load_library();
+                    }
                     return self.load_books();
                 }
             }
@@ -2358,7 +2387,14 @@ impl App {
             Message::Search(s) => {
                 self.search = s;
                 // The first match is where Enter goes.
-                self.focus = crate::screens::LIBRARY_ROWS;
+                self.focus = if self.prefs.wiki == Wiki::Fan {
+                    1
+                } else {
+                    crate::screens::LIBRARY_ROWS
+                };
+                if !matches!(self.lookup, Lookup::Looking(_)) {
+                    self.lookup = Lookup::Idle;
+                }
             }
             Message::LanguageSearch(s) => {
                 self.language_search = s;
@@ -2367,11 +2403,44 @@ impl App {
             Message::Submit => return self.press(Key::Confirm),
             Message::OpenBook(book) => {
                 self.book = Some(book);
+                self.site = None;
                 self.go(Screen::Book);
+            }
+            Message::FindWiki(address) => {
+                if matches!(self.lookup, Lookup::Looking(_)) {
+                    return Task::none();
+                }
+                self.lookup = Lookup::Looking(address.clone());
+                let asked = address.clone();
+                return Task::perform(
+                    background(move || xwa_wiki::Site::find(&address).map_err(|e| e.to_string())),
+                    move |found| Message::WikiFound(asked.clone(), found.map(Box::new)),
+                );
+            }
+            Message::WikiFound(address, found) => {
+                // Someone who has gone elsewhere since is left there.
+                let waiting = self.lookup == Lookup::Looking(address)
+                    && self.screen == Screen::Library
+                    && self.prefs.wiki == Wiki::Fan;
+                self.lookup = match found {
+                    Err(e) if waiting => Lookup::Failed(e),
+                    Ok(site) if waiting => {
+                        self.book = Some(library::site_book(&site, true));
+                        self.site = Some(*site);
+                        self.go(Screen::Book);
+                        Lookup::Idle
+                    }
+                    _ => Lookup::Idle,
+                };
+            }
+            Message::ToggleWikiPictures => {
+                if let (Some(b), Some(site)) = (&self.book, &self.site) {
+                    self.book = Some(library::site_book(site, !b.has_pictures()));
+                }
             }
             Message::Download => {
                 if let Some(book) = self.book.clone() {
-                    self.downloads.add(book);
+                    self.downloads.add(book, self.site.clone());
                 }
                 let start = self.next_download();
                 // The rows change: start again at the top, not on whatever
@@ -2439,7 +2508,7 @@ impl App {
             Message::ResumeDownload(id) => {
                 self.popup = None;
                 if let Some(d) = self.downloads.get(&id) {
-                    self.downloads.add(d.book.clone());
+                    self.downloads.add(d.book.clone(), None);
                 }
                 return self.next_download();
             }
@@ -2461,7 +2530,11 @@ impl App {
     /// Work a screen needs when it is opened.
     fn entered(&mut self) -> Task<Message> {
         match self.screen {
-            Screen::Library if self.languages.is_empty() && !self.library_failed => {
+            Screen::Library
+                if self.prefs.wiki != Wiki::Fan
+                    && self.languages.is_empty()
+                    && !self.library_failed =>
+            {
                 Task::batch([self.load_library(), operation::focus(SEARCH_ID)])
             }
             Screen::Library | Screen::Languages => operation::focus(SEARCH_ID),
@@ -3165,7 +3238,13 @@ impl App {
     fn next_download(&mut self) -> Task<Message> {
         use iced::futures::StreamExt;
         let (job, cancel) = Job::start();
-        let Some((run, url, dir)) = self.downloads.start_next(job, self.download_dir()) else {
+        let Some(downloads::Start {
+            run,
+            book,
+            site,
+            dir,
+        }) = self.downloads.start_next(job, self.download_dir())
+        else {
             return Task::none();
         };
         let worker = async move {
@@ -3173,7 +3252,22 @@ impl App {
             std::thread::spawn(move || {
                 let mut throttle = Throttle::default();
                 let mut rate = Rate::default();
-                let result = xwa_fetch::Client::new().download(&url, &dir, &mut |p| {
+                if let Some(site) = site {
+                    let options = xwa_wiki::Options {
+                        pictures: book.has_pictures(),
+                    };
+                    let result = xwa_wiki::download(&site, options, &dir, &mut |p| {
+                        if throttle.due(p.stage as usize) {
+                            let _ = tx.unbounded_send(Event::Progress(wiki_progress(&p)));
+                        }
+                        !cancel.load(Ordering::Relaxed)
+                    });
+                    let _ = tx.unbounded_send(Event::Done(
+                        result.map(|s| s.path).map_err(|e| e.to_string()),
+                    ));
+                    return;
+                }
+                let result = xwa_fetch::Client::new().download(&book.url, &dir, &mut |p| {
                     let speed = rate.add(p.done);
                     if !throttle.due(p.stage as usize) {
                         return !cancel.load(Ordering::Relaxed);
@@ -3313,6 +3407,45 @@ fn clock() -> String {
 }
 
 /// Runs `f` on its own thread and resolves to its result.
+/// Where the download of a wiki from its own site is.
+fn wiki_progress(p: &xwa_wiki::Progress) -> Progress {
+    let part = |(done, total): (u64, u64)| done as f32 / total.max(1) as f32;
+    let (label, fraction, step) = match p.stage {
+        xwa_wiki::Stage::Listing => (
+            format!("Asking what it has: {} pages", group(p.pages.0)),
+            0.0,
+            0,
+        ),
+        xwa_wiki::Stage::Downloading => (
+            if p.pictures.1 > 0 {
+                format!(
+                    "{} of {} pages · {} pictures",
+                    group(p.pages.0),
+                    group(p.pages.1),
+                    group(p.pictures.0)
+                )
+            } else {
+                format!("{} of {} pages", group(p.pages.0), group(p.pages.1))
+            },
+            // The pictures keep up with the pages, and end soon after.
+            if p.pages.0 < p.pages.1 {
+                0.95 * part(p.pages)
+            } else {
+                0.95 + 0.05 * part(p.pictures)
+            },
+            0,
+        ),
+        xwa_wiki::Stage::Packing => ("Making the ZIM file…".into(), part(p.pages), 1),
+    };
+    Progress {
+        label,
+        fraction,
+        step,
+        rate: None,
+        left: p.left,
+    }
+}
+
 fn background<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = T> {

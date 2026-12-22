@@ -12,8 +12,8 @@ use iced::{Alignment, Background, Element, Length, Padding, Shadow, mouse};
 use xwa_fetch::size_text;
 
 use crate::app::{
-    App, ArchiveFont, Choice, FirmwareChoice, Job, Message, Popup, SEARCH_ID, Screen, ZOOMS,
-    ZimInfo, conversion_steps, group,
+    App, ArchiveFont, Choice, FirmwareChoice, Job, Lookup, Message, Popup, SEARCH_ID, Screen,
+    ZOOMS, ZimInfo, conversion_steps, group,
 };
 use crate::device::{Body, Finish, Glass, Key, Model, margin};
 use crate::downloads::{Download, Fetch};
@@ -118,6 +118,16 @@ pub(crate) fn file_name(path: &Path) -> String {
 
 fn percent(fraction: f32) -> String {
     format!("{:.0}%", (fraction * 100.0).floor())
+}
+
+/// How long something takes, for before it starts.
+fn rough_time(time: Duration) -> String {
+    let minutes = time.as_secs().div_ceil(60);
+    match minutes {
+        0..=5 => "a few minutes".into(),
+        6..=89 => format!("about {} minutes", minutes.div_ceil(5) * 5),
+        _ => format!("about {} hours", (minutes + 30) / 60),
+    }
 }
 
 fn time_left(left: Duration) -> String {
@@ -492,19 +502,76 @@ impl App {
         }
     }
 
+    /// Get Wikis, for the wikis that are on sites of their own.
+    fn fan_page(&self) -> Page {
+        let mut rows = vec![self.wiki_row()];
+        let looking = matches!(self.lookup, Lookup::Looking(_));
+        let shown = library::find_fan_wikis(&self.search);
+        let typed = self.search.trim();
+        // What was typed is an address, or the name of one not listed.
+        if typed.contains('.') || (shown.is_empty() && !typed.is_empty()) {
+            let place = if typed.contains('.') {
+                "Look for a wiki at this address".to_string()
+            } else {
+                "Look for a wiki of this name on Fandom".to_string()
+            };
+            rows.push(
+                Row::new(Kind::Item, typed)
+                    .subtitle(place)
+                    .opens()
+                    .on_press_maybe((!looking).then(|| Message::FindWiki(typed.to_string()))),
+            );
+        }
+        for w in shown {
+            let getting = self
+                .downloads
+                .items
+                .iter()
+                .find(|d| d.site.as_ref().is_some_and(|s| s.host() == w.host));
+            let row = Row::new(Kind::Item, w.title)
+                .subtitle(format!("{} · {}", w.about, w.host))
+                .on_press_maybe((!looking).then(|| Message::FindWiki(w.host.to_string())));
+            rows.push(match getting {
+                Some(d) => row.value(d.badge()),
+                None => row,
+            });
+        }
+        Page {
+            title: "Get Wikis".into(),
+            subtitle: None,
+            back: true,
+            top: FIELD_TOP,
+            bottom: if self.lookup == Lookup::Idle {
+                0.0
+            } else {
+                96.0
+            },
+            rows,
+            note: None,
+            hints: ["« Back", "Open", "Up", "Down"],
+        }
+    }
+
+    fn wiki_row(&self) -> Row<Message> {
+        Row::new(Kind::Setting, "Wiki")
+            .value(self.prefs.wiki.name())
+            .tip(
+                "Which wiki to list: Wikipedia (the encyclopedia), Wiktionary (a \
+                 dictionary), Wikivoyage (travel guides), Wikibooks (textbooks), \
+                 Wikiquote (quotations), Wikisource (texts), Wikiversity (courses), \
+                 Vikidia (an encyclopedia for children), or the wikis fans keep about \
+                 books, films and games, on Fandom and elsewhere.",
+            )
+            .on_press(Message::Choose(Choice::Wiki))
+    }
+
     fn library_page(&self) -> Page {
-        let wiki = self.prefs.wiki;
+        if self.prefs.wiki == Wiki::Fan {
+            return self.fan_page();
+        }
         let view = self.prefs.view;
         let mut rows = vec![
-            Row::new(Kind::Setting, "Wiki")
-                .value(wiki.name())
-                .tip(
-                    "Which wiki to list: Wikipedia (the encyclopedia), Wiktionary (a \
-                     dictionary), Wikivoyage (travel guides), Wikibooks (textbooks), \
-                     Wikiquote (quotations), Wikisource (texts), Wikiversity (courses) or \
-                     Vikidia (an encyclopedia for children).",
-                )
-                .on_press(Message::Choose(Choice::Wiki)),
+            self.wiki_row(),
             Row::new(Kind::Setting, "Language")
                 .value(
                     self.language
@@ -661,7 +728,8 @@ impl App {
             .on_press(Message::Open(Screen::Downloads));
         let mut page = Page {
             title: b.title.clone(),
-            subtitle: (!b.flavour.is_empty()).then(|| b.flavour.clone()),
+            // Kiwix's name for the kind of file; the row says it for others.
+            subtitle: (self.site.is_none() && !b.flavour.is_empty()).then(|| b.flavour.clone()),
             back: true,
             top: SUMMARY_TOP,
             bottom: if self.book_note().is_some() {
@@ -694,6 +762,23 @@ impl App {
             }),
             Row::new(Kind::Info, "Published").value(b.date.clone()),
         ];
+        if let Some(site) = &self.site {
+            // On its own site: what it has now, and what that comes to.
+            let choice = Row::new(Kind::Setting, "Pictures")
+                .value(on_off(b.has_pictures()))
+                .tip(
+                    "Off leaves the pictures out: a far smaller download, with all the \
+                     text and tables.",
+                );
+            page.rows = vec![
+                Row::new(Kind::Info, "Articles").value(group(b.article_count)),
+                Row::new(Kind::Info, "Size").value(format!("about {}", size_text(b.size))),
+                Row::new(Kind::Info, "Time").value(rough_time(site.time_estimate())),
+            ];
+            if state.is_none() {
+                page.rows.push(choice.on_press(Message::ToggleWikiPictures));
+            }
+        }
         let more = match state {
             None => vec![
                 Row::new(Kind::Item, "Save in")
@@ -736,6 +821,11 @@ impl App {
             None if self.downloads.is_running() => {
                 Some("Another file is downloading. This one will wait its turn.".into())
             }
+            None if self.site.is_some() => Some(
+                "The pages come one at a time, to go easy on the wiki's site. You can pause \
+                 and carry on later."
+                    .into(),
+            ),
             None | Some(Fetch::Running { .. }) => None,
             Some(Fetch::Waiting) => {
                 Some("Waiting its turn: it starts when the files before it are done.".into())
@@ -1413,7 +1503,11 @@ impl App {
         match self.screen {
             Screen::Home => self.home_tile(w),
             Screen::Library => search(eink::field(
-                "Search titles",
+                if self.prefs.wiki == Wiki::Fan {
+                    "Search, or type a wiki's address"
+                } else {
+                    "Search titles"
+                },
                 &self.search,
                 Message::Search,
                 Some(Message::Submit),
@@ -1612,6 +1706,11 @@ impl App {
             Screen::Book => match self.book_note() {
                 Some(s) => note(&s),
                 None => Space::new().into(),
+            },
+            Screen::Library => match &self.lookup {
+                Lookup::Looking(what) => note(&format!("Looking for {what}…")),
+                Lookup::Failed(why) => note(&format!("That did not work: {why}.")),
+                Lookup::Idle => Space::new().into(),
             },
             Screen::Firmware => match &self.install {
                 Job::Finished(Ok(s)) => note(s),
