@@ -1,5 +1,5 @@
-//! Downloads from the Kiwix library: one at a time, the rest waiting their
-//! turn. Each can be paused (a later start carries on from its unfinished
+//! Downloads from the Kiwix library, and of wikis from their own sites: one
+//! at a time, the rest waiting their turn. Each can be paused (a later start carries on from its unfinished
 //! file), resumed, retried or taken off the list.
 
 use std::path::PathBuf;
@@ -28,6 +28,11 @@ pub enum Fetch {
 #[derive(Debug)]
 pub struct Download {
     pub book: Book,
+    /// The wiki's own site, for one that is not in the library.
+    pub site: Option<xwa_wiki::Site>,
+    /// How many pictures its server would not send, and which that was:
+    /// they can be asked for again, without the rest.
+    pub missing: Option<(u64, String)>,
     pub state: Fetch,
     /// The folder it is saved in, from its first start: a paused download
     /// carries on there.
@@ -70,7 +75,11 @@ impl Download {
     /// what matters most first, as the end may be cut off.
     pub fn line(&self) -> String {
         let what = self.book.flavour_description();
-        let size = size_text(self.book.size);
+        // A wiki from its own site has no file yet: its size is a guess.
+        let size = match self.site {
+            Some(_) => format!("about {}", size_text(self.book.size)),
+            None => size_text(self.book.size),
+        };
         match &self.state {
             Fetch::Waiting => format!("{size} · {what}"),
             Fetch::Running { job, .. } => job.label().to_string(),
@@ -93,6 +102,15 @@ impl Download {
             Fetch::Failed(_) => "Stopped".into(),
         }
     }
+}
+
+/// What a worker needs to start a download.
+#[derive(Debug)]
+pub struct Start {
+    pub run: u64,
+    pub book: Book,
+    pub site: Option<xwa_wiki::Site>,
+    pub dir: PathBuf,
 }
 
 #[derive(Debug, Default)]
@@ -125,16 +143,21 @@ impl Queue {
     }
 
     /// Adds a book to wait its turn; a book already on the list that
-    /// stopped or was paused waits again instead.
-    pub fn add(&mut self, book: Book) {
+    /// stopped or was paused waits again instead. `site` is where a wiki
+    /// comes from that is not in the library.
+    pub fn add(&mut self, book: Book, site: Option<xwa_wiki::Site>) {
         match self.items.iter_mut().find(|d| d.id() == book.id) {
             Some(d) => {
-                if matches!(d.state, Fetch::Paused { .. } | Fetch::Failed(_)) {
+                if matches!(d.state, Fetch::Paused { .. } | Fetch::Failed(_))
+                    || (matches!(d.state, Fetch::Done(_)) && d.missing.is_some())
+                {
                     d.state = Fetch::Waiting;
                 }
             }
             None => self.items.push(Download {
                 book,
+                site,
+                missing: None,
                 state: Fetch::Waiting,
                 dir: None,
             }),
@@ -142,9 +165,8 @@ impl Queue {
     }
 
     /// Starts the next waiting download with `job`, if nothing is
-    /// downloading. Gives the worker what it needs: the run, the link and
-    /// the folder (`dir` for a first start).
-    pub fn start_next(&mut self, job: Job, dir: PathBuf) -> Option<(u64, String, PathBuf)> {
+    /// downloading, in the folder `dir` if it is its first start.
+    pub fn start_next(&mut self, job: Job, dir: PathBuf) -> Option<Start> {
         if self.is_running() {
             return None;
         }
@@ -153,12 +175,18 @@ impl Queue {
             .iter_mut()
             .find(|d| matches!(d.state, Fetch::Waiting))?;
         self.runs += 1;
+        d.missing = None;
         let dir = d.dir.get_or_insert(dir).clone();
         d.state = Fetch::Running {
             job,
             run: self.runs,
         };
-        Some((self.runs, d.book.url.clone(), dir))
+        Some(Start {
+            run: self.runs,
+            book: d.book.clone(),
+            site: d.site.clone(),
+            dir,
+        })
     }
 
     /// Takes a download off the list, with its unfinished file: a running
@@ -177,7 +205,7 @@ impl Queue {
                     self.leaving.push((*run, part));
                 }
             }
-            Fetch::Done(_) => {}
+            Fetch::Done(_) if d.missing.is_none() => {}
             _ => {
                 if let Some(part) = part {
                     let _ = std::fs::remove_file(part);
@@ -298,13 +326,13 @@ mod tests {
     #[test]
     fn books_wait_their_turn() {
         let mut q = Queue::default();
-        q.add(book("a"));
-        q.add(book("b"));
-        q.add(book("a"));
+        q.add(book("a"), None);
+        q.add(book("b"), None);
+        q.add(book("a"), None);
         assert_eq!(q.items.len(), 2, "a book is listed once");
         let dir = PathBuf::from("/downloads");
-        let (run, url, _) = q.start_next(Job::start().0, dir.clone()).unwrap();
-        assert_eq!(url, "https://example.org/a.zim.meta4");
+        let Start { run, book: b, .. } = q.start_next(Job::start().0, dir.clone()).unwrap();
+        assert_eq!(b.url, "https://example.org/a.zim.meta4");
         assert!(
             q.start_next(Job::start().0, dir.clone()).is_none(),
             "one at a time"
@@ -322,10 +350,10 @@ mod tests {
             "40% of 2.0 GB · complete articles with pictures"
         );
         assert_eq!(q.items[0].part(), Some(dir.join("a.zim.part")));
-        let (_, url, _) = q.start_next(Job::start().0, dir.clone()).unwrap();
-        assert_eq!(url, "https://example.org/b.zim.meta4");
+        let Start { book: b, .. } = q.start_next(Job::start().0, dir.clone()).unwrap();
+        assert_eq!(b.url, "https://example.org/b.zim.meta4");
         // Asking again for a paused book puts it back in the queue.
-        q.add(book("a"));
+        q.add(book("a"), None);
         assert!(matches!(q.items[0].state, Fetch::Waiting));
         assert_eq!(q.summary().as_deref(), Some("B 0% · 1 waiting"));
     }
@@ -335,8 +363,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xwa-queue-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut q = Queue::default();
-        q.add(book("a"));
-        let (run, ..) = q.start_next(Job::start().0, dir.clone()).unwrap();
+        q.add(book("a"), None);
+        let run = q.start_next(Job::start().0, dir.clone()).unwrap().run;
         let part = q.items[0].part().unwrap();
         std::fs::write(&part, b"half").unwrap();
 
@@ -348,7 +376,7 @@ mod tests {
         assert!(!part.exists());
 
         // Paused, then taken off: the file goes at once.
-        q.add(book("a"));
+        q.add(book("a"), None);
         q.start_next(Job::start().0, dir.clone()).unwrap();
         std::fs::write(&part, b"half").unwrap();
         q.items[0].state = Fetch::Paused { fraction: 0.5 };
@@ -357,12 +385,12 @@ mod tests {
 
         // Taken off and back again before the worker stopped: the new
         // start carries on from the file, so it stays.
-        q.add(book("a"));
-        let (old, ..) = q.start_next(Job::start().0, dir.clone()).unwrap();
+        q.add(book("a"), None);
+        let old = q.start_next(Job::start().0, dir.clone()).unwrap().run;
         std::fs::write(&part, b"half").unwrap();
         q.remove("a");
-        q.add(book("a"));
-        let (new, ..) = q.start_next(Job::start().0, dir.clone()).unwrap();
+        q.add(book("a"), None);
+        let new = q.start_next(Job::start().0, dir.clone()).unwrap().run;
         assert_ne!(old, new);
         q.stopped(old);
         assert!(part.exists());

@@ -1,7 +1,7 @@
 <h1 align="center">xwa-tool</h1>
 
 <p align="center">
-  <strong>Wikipedia, and every other Kiwix wiki, offline on your Xteink e-reader.</strong>
+  <strong>Wikipedia, every other Kiwix wiki, and the wikis of Fandom and beyond, offline on your Xteink e-reader.</strong>
 </p>
 
 <p align="center">
@@ -41,7 +41,7 @@ It's a desktop app drawn as the e-reader itself, plus a command line that does t
 <td width="50%" valign="top">
 
 **📚 Get wikis**<br>
-Browse the Kiwix library by language: Wikipedia, Wiktionary, Wikivoyage, Wikibooks, Wikiquote, Wikisource, Wikiversity and Vikidia. Filter, sort, and download with pause and resume.
+Browse the Kiwix library by language: Wikipedia, Wiktionary, Wikivoyage, Wikibooks, Wikiquote, Wikisource, Wikiversity and Vikidia. Filter, sort, and download with pause and resume. Or get a **fan wiki** from its own site: Dune, Tolkien, Star Trek, or any other that runs MediaWiki.
 
 </td>
 <td width="50%" valign="top">
@@ -116,6 +116,8 @@ The window *is* the reader: an X4 Pro, X4 or X3, in a black or white case. Its s
 </p>
 
 **Get Wikis** lists the Kiwix library by language. You can filter it (with or without pictures, the whole wiki or a topic selection, complete articles or introductions only) and sort it (by title, size, date or number of articles). Downloads queue up, show their speed and time left, and can be paused, resumed or removed. If interrupted, they resume where they stopped, trying the next mirror when one fails, and every file is checked against its SHA-256.
+
+For a wiki the library doesn't have, choose **Fan wikis** under *Wiki*. Pick one of the well-known ones, search by subject, or type any wiki's address (that of any page in it will do). xwa-tool looks at the site, tells you how many articles it has and about how long it takes, and downloads it as a ZIM file like any other. [How that works, and what it asks of the site](docs/wikis.md).
 
 <p align="center">
   <img src="docs/images/convert.png" alt="Convert: the settings with a tip explaining where the archive is saved, a conversion under way with its steps, and a finished conversion" width="840">
@@ -234,6 +236,10 @@ xwa-tool catalog --lang fra --search medecine
 xwa-tool catalog --languages
 xwa-tool download wikipedia_en_ray-charles --flavour maxi --dir ~/Downloads
 
+# Download a wiki that isn't in the library from its own site
+xwa-tool download-wiki dune.fandom.com --info              # what it has, and how long it takes
+xwa-tool download-wiki dune.fandom.com --dir ~/Downloads   # stopped, it carries on next time
+
 # Convert
 xwa-tool convert wikipedia_en_100_2026-08.zim              # for the X4 Pro
 xwa-tool convert wikipedia_en_100_2026-08.zim --device x4  # for the X4 or X3
@@ -329,7 +335,7 @@ On the X4 and X4 Pro, xwa-tool can keep two firmwares and let you switch between
 |---|---|
 | Settings (`app.txt`, `graphics.txt`), and a `crash.txt` report if the app ever fails | `xwa-tool` in the configuration folder: `%APPDATA%` · `~/.config` · `~/Library/Application Support` |
 | Noto fonts (`fonts`) and sharper diagrams (`diagrams`), kept for next time | `xwa-tool` in the cache folder: `%LOCALAPPDATA%` · `~/.cache` · `~/Library/Caches` |
-| Downloaded ZIM files | Your Downloads folder, unless you choose another |
+| Downloaded ZIM files, and unfinished ones (`.part`) | Your Downloads folder, unless you choose another |
 | Readers' own bootloaders, kept when dual boot is turned on (`bootloaders/<MAC address>.bin`) | `xwa-tool` in the data folder: `%APPDATA%` · `~/.local/share` · `~/Library/Application Support` |
 | The start of a reader's flash, kept before it is repaired (`repairs/<MAC address>-<time>.bin`) | `xwa-tool` in the data folder, as above |
 
@@ -348,15 +354,16 @@ cargo test --workspace
 
 | Part | What it is |
 |---|---|
-| [`xwa-zim`](crates/xwa-zim) | ZIM reader: metadata, directory, zstd and XZ clusters |
+| [`xwa-zim`](crates/xwa-zim) | ZIM reader (metadata, directory, zstd and XZ clusters) and writer |
 | [`xwa-format`](crates/xwa-format) | The XWA format: content encoding, title index, writer, reader and verifier. The writer compresses on every core and gives the same bytes for the same input |
 | [`xwa-convert`](crates/xwa-convert) | ZIM to XWA: article extraction, pictures, formulas, the fallback font |
 | [`xwa-fetch`](crates/xwa-fetch) | The Kiwix catalogue, downloads, SD cards, sharper diagrams, fonts |
+| [`xwa-wiki`](crates/xwa-wiki) | Downloads wikis from their own sites (MediaWiki's API) as ZIM files |
 | [`xwa-flash`](crates/xwa-flash) | Firmware installation over USB (with [espflash](https://github.com/esp-rs/espflash)) |
 | [`xwa-cli`](crates/xwa-cli) | The `xwa-tool` command line |
 | [`xwa-gui`](crates/xwa-gui) | The `xwa-tool-gui` app ([iced](https://iced.rs)) |
 | [`xtask`](xtask) | `cargo xtask licenses` (the release's third-party notice), `days` (each Wikipedia's day articles, from Wikidata), `fonts` (the Noto font catalogue; `--rare` for the fonts for rare characters), `unicode` (code points no font draws) |
-| [`docs`](docs) | The [XWA format specification](docs/format-spec-v0.md) |
+| [`docs`](docs) | The [XWA format specification](docs/format-spec-v0.md), [downloading wikis from their own sites](docs/wikis.md), and [dual boot](docs/dual-boot.md) |
 
 Every push to `main` builds the Windows, macOS and Linux zips, which are kept as workflow artifacts. Pushing a `v*` tag attaches them to a GitHub release.
 
@@ -366,7 +373,7 @@ xwa-tool is in the **public domain**, under the [Unlicense](LICENSE).
 
 It stands on the work of many others:
 
-- **[Kiwix](https://kiwix.org)** and **[Wikimedia](https://wikimedia.org)** make the ZIM files. The articles in an archive keep their own licences (for Wikipedia, CC BY-SA), and each archive names its source.
+- **[Kiwix](https://kiwix.org)** and **[Wikimedia](https://wikimedia.org)** make the ZIM files. The articles in an archive keep their own licences (for Wikipedia, CC BY-SA), and each archive names its source. So do the fan wikis xwa-tool downloads itself: their writers' work, under the licence each wiki gives.
 - **[KaTeX](https://katex.org)**: its fonts are embedded for drawing formulas (SIL Open Font License).
 - **[Noto](https://fonts.google.com/noto)**: the fallback glyphs come from the Noto fonts (SIL Open Font License).
 - **[Plangothic](https://github.com/Fitzgerald-Porthmouth-Koenigsegg/Plangothic-Project)**, **[Sealie](https://github.com/iebb/sealie)**, **[NewGardiner](https://github.com/nederhof/newgardiner)**, **[Mallige](https://github.com/TantryTuluFonts/Mallige_unicode)** and **[GNU Unifont](https://unifoundry.com/unifont/)** draw rare characters, when chosen (SIL Open Font License; Unifont is also under the GNU GPL with the font embedding exception).

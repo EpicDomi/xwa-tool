@@ -160,7 +160,7 @@ fn queue(app: &mut App) {
         (14, Fetch::Failed("The mirrors stopped answering.".into())),
     ];
     for (i, state) in states {
-        app.downloads.add(books[i].clone());
+        app.downloads.add(books[i].clone(), None);
         app.downloads.items.last_mut().unwrap().state = state;
     }
 }
@@ -492,6 +492,123 @@ fn watching_a_download_finish_goes_on_to_converting_it() {
     press(&mut app, Key::Back);
     assert_eq!(app.screen, Screen::Book);
     assert!(titles(&app).contains(&"Convert".to_string()));
+}
+
+/// The Dune Wiki, as it describes itself.
+fn dune() -> xwa_wiki::Site {
+    xwa_wiki::Site {
+        api: "https://dune.fandom.com/api.php".into(),
+        name: "Dune Wiki".into(),
+        language: "en".into(),
+        articles: 5176,
+        pictures: 7042,
+        license: "CC-BY-SA".into(),
+        license_url: "https://www.fandom.com/licensing".into(),
+        article_path: "/wiki/$1".into(),
+        main_page: "Dune Wiki".into(),
+        logo: None,
+        namespaces: vec![0],
+        delay: Duration::ZERO,
+    }
+}
+
+#[test]
+fn fan_wikis_are_found_on_their_own_sites() {
+    use crate::app::Lookup;
+    use crate::library::Wiki;
+    let mut app = app(Model::X4Pro);
+    app.prefs.wiki = Wiki::Fan;
+    let _ = app.update(Message::Open(Screen::Library));
+    assert!(
+        app.library_status.is_none(),
+        "the Kiwix library is not asked"
+    );
+    assert!(titles(&app).contains(&"Dune Wiki".to_string()));
+
+    // Searching finds it by what it is about; Enter looks at its site.
+    let _ = app.update(Message::Search("herbert".into()));
+    assert_eq!(titles(&app), ["Wiki", "Dune Wiki"]);
+    press(&mut app, Key::Confirm);
+    assert_eq!(app.lookup, Lookup::Looking("dune.fandom.com".into()));
+    // An answer about another is not taken for it.
+    let _ = app.update(Message::WikiFound("x.org".into(), Ok(Box::new(dune()))));
+    assert_eq!(app.screen, Screen::Library);
+    let _ = app.update(Message::FindWiki("dune.fandom.com".into()));
+    let _ = app.update(Message::WikiFound(
+        "dune.fandom.com".into(),
+        Ok(Box::new(dune())),
+    ));
+    assert_eq!(app.screen, Screen::Book);
+    let value = |app: &App, title: &str| {
+        let page = app.page();
+        let row = page.rows.iter().find(|r| r.title == title);
+        row.and_then(|r| r.value.clone()).unwrap_or_default()
+    };
+    assert_eq!(value(&app, "Articles"), "5,176");
+    assert_eq!(value(&app, "Time"), "about 40 minutes");
+    let with = value(&app, "Size");
+    let _ = app.update(Message::ToggleWikiPictures);
+    assert_eq!(value(&app, "Pictures"), "OFF");
+    assert_ne!(value(&app, "Size"), with);
+    assert_eq!(
+        app.book.as_ref().unwrap().file_name(),
+        "dune.fandom.com_en_all_nopic.zim"
+    );
+    // It waits its turn with the library's.
+    let _ = app.update(Message::RemoveDownload(String::new()));
+    app.downloads.add(library()[5].clone(), None);
+    app.downloads.items[0].state = Fetch::Running {
+        job: running(0.1, 0, ""),
+        run: 1,
+    };
+    let _ = app.update(Message::Download);
+    assert!(matches!(app.downloads.items[1].state, Fetch::Waiting));
+    assert_eq!(app.downloads.items[1].site, Some(dune()));
+}
+
+#[test]
+fn a_wiki_without_all_its_pictures_can_get_them_later() {
+    let mut app = app(Model::X4Pro);
+    app.book = Some(crate::library::site_book(&dune(), true));
+    app.site = Some(dune());
+    app.screen = Screen::Book;
+    let _ = app.update(Message::Download);
+    let run = run_of(&app, 0);
+    let server = "static.wikia.nocookie.net (answer 403)".to_string();
+    let _ = app.update(Message::PicturesMissing(run, 3204, server));
+    let zim = PathBuf::from("/home/reader/dune.zim");
+    let _ = app.update(Message::Downloading(run, Event::Done(Ok(zim.clone()))));
+    assert_eq!(app.screen, Screen::Book, "it says so before converting");
+    assert_eq!(app.zim, Some(zim), "though it can be converted as it is");
+    let rows = titles(&app);
+    assert!(rows.contains(&"Convert".into()));
+    assert!(rows.contains(&"Get the missing pictures".into()));
+    let _ = app.update(Message::ResumeDownload(app.book.clone().unwrap().id));
+    assert_ne!(run_of(&app, 0), run);
+    assert_eq!(app.downloads.items[0].missing, None);
+}
+
+#[test]
+fn any_wiki_is_found_by_its_address() {
+    use crate::app::Lookup;
+    use crate::library::Wiki;
+    let mut app = app(Model::X4);
+    app.prefs.wiki = Wiki::Fan;
+    let _ = app.update(Message::Open(Screen::Library));
+    let _ = app.update(Message::Search("wiki.example.org/x".into()));
+    assert_eq!(titles(&app), ["Wiki", "wiki.example.org/x"]);
+    press(&mut app, Key::Confirm);
+    assert_eq!(app.lookup, Lookup::Looking("wiki.example.org/x".into()));
+    let _ = app.update(Message::WikiFound(
+        "wiki.example.org/x".into(),
+        Err("no wiki was found at wiki.example.org".into()),
+    ));
+    assert!(matches!(app.lookup, Lookup::Failed(_)));
+    assert_eq!(app.screen, Screen::Library);
+    // A name that is not listed may be one of Fandom's.
+    let _ = app.update(Message::Search("cooking".into()));
+    assert_eq!(titles(&app), ["Wiki", "cooking"]);
+    assert_eq!(app.lookup, Lookup::Idle, "typing puts the trouble away");
 }
 
 #[test]
@@ -1251,6 +1368,35 @@ fn screens() {
             a.prefs.finish = Some(finish);
             snap(&a, &dir, &format!("{tag}-{}-home", finish.key()));
         }
+
+        let mut a = app(model);
+        a.prefs.wiki = crate::library::Wiki::Fan;
+        let _ = a.update(Message::Open(Screen::Library));
+        let _ = a.update(Message::Focus(4));
+        snap(&a, &dir, &format!("{tag}-fan"));
+        let _ = a.update(Message::Search("tolkien.example.org".into()));
+        a.lookup = crate::app::Lookup::Failed(
+            "tolkien.example.org does not let programs download its pages".into(),
+        );
+        snap(&a, &dir, &format!("{tag}-fan-address"));
+        let _ = a.update(Message::Search("dune".into()));
+        a.lookup = crate::app::Lookup::Looking("dune.fandom.com".into());
+        let _ = a.update(Message::WikiFound(
+            "dune.fandom.com".into(),
+            Ok(Box::new(dune())),
+        ));
+        snap(&a, &dir, &format!("{tag}-fan-book"));
+        let book = a.book.clone().unwrap();
+        a.downloads.add(book, Some(dune()));
+        a.downloads.items[0].state = Fetch::Running {
+            job: running(0.23, 0, "1,254 of 5,176 pages · 1,866 pictures"),
+            run: 1,
+        };
+        snap(&a, &dir, &format!("{tag}-fan-downloading"));
+        a.downloads.items[0].state = Fetch::Done(PathBuf::from("/home/reader/Downloads/dune.zim"));
+        a.downloads.items[0].missing =
+            Some((3204, "static.wikia.nocookie.net (answer 403)".into()));
+        snap(&a, &dir, &format!("{tag}-fan-missing"));
 
         let mut a = app(model);
         with_library(&mut a);

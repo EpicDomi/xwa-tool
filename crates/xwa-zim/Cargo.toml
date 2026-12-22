@@ -1,6 +1,6 @@
 [package]
 name = "xwa-zim"
-description = "Read-only reader for Kiwix ZIM archives"
+description = "Reader and writer for Kiwix ZIM archives"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +10,4 @@ repository.workspace = true
 zstd.workspace = true
 lzma-rs.workspace = true
 thiserror.workspace = true
+md-5.workspace = true

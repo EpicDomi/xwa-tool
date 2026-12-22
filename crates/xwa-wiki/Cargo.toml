@@ -1,0 +1,21 @@
+[package]
+name = "xwa-wiki"
+description = "Downloads MediaWiki sites (Fandom's and others) as ZIM files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xwa-zim.workspace = true
+ureq.workspace = true
+serde_json.workspace = true
+scraper.workspace = true
+ego-tree.workspace = true
+percent-encoding.workspace = true
+md-5.workspace = true
+crc32fast.workspace = true
+zstd.workspace = true
+rayon.workspace = true
+image.workspace = true
+thiserror.workspace = true

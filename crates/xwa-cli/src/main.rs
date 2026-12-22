@@ -152,6 +152,23 @@ enum Command {
         #[arg(long, default_value = ".")]
         dir: PathBuf,
     },
+    /// Download a whole wiki from its own site as a ZIM file, for wikis the
+    /// Kiwix library does not have: Fandom's, and others that run MediaWiki
+    /// and let programs read them. Stopped, it carries on next time.
+    DownloadWiki {
+        /// The wiki's address, or that of any page in it
+        /// (dune.fandom.com); a name alone is a wiki on Fandom (dune).
+        address: String,
+        /// Leave out the pictures.
+        #[arg(long)]
+        no_pictures: bool,
+        /// Only say what the wiki has, and about how long it would take.
+        #[arg(long)]
+        info: bool,
+        /// Folder to download into.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
     /// Copy an archive to an SD card (or another folder).
     Copy {
         /// The XWA file.
@@ -368,6 +385,12 @@ fn main() -> ExitCode {
             languages,
         } => catalog(&lang, &category, search.as_deref(), languages),
         Command::Download { name, flavour, dir } => download(&name, &flavour, &dir),
+        Command::DownloadWiki {
+            address,
+            no_pictures,
+            info,
+            dir,
+        } => download_wiki(&address, !no_pictures, info, &dir),
         Command::Copy { file, to } => copy(&file, to.as_deref()),
         Command::Info { file, decompress } => info(&file, decompress),
         Command::Verify { file } => verify(&file),
@@ -605,6 +628,84 @@ fn download(name: &str, flavour: &str, dir: &Path) -> CliResult {
     Ok(())
 }
 
+/// A length of time in hours and minutes, roughly.
+fn about(time: Duration) -> String {
+    let minutes = time.as_secs().div_ceil(60);
+    match minutes {
+        0..=1 => "about a minute".into(),
+        2..=89 => format!("about {minutes} minutes"),
+        _ => format!("about {} hours", (minutes + 30) / 60),
+    }
+}
+
+fn download_wiki(address: &str, pictures: bool, info: bool, dir: &Path) -> CliResult {
+    use xwa_wiki::Stage;
+    let site = xwa_wiki::Site::find(address)?;
+    let options = xwa_wiki::Options { pictures };
+    println!(
+        "{} ({}): {} articles, {} pictures; licence: {}",
+        site.name,
+        site.host(),
+        site.articles,
+        site.pictures,
+        if site.license.is_empty() {
+            "not given"
+        } else {
+            &site.license
+        }
+    );
+    println!(
+        "{} to download, one page at a time; the ZIM will take about {}",
+        about(site.time_estimate()),
+        xwa_fetch::size_text(site.size_estimate(options))
+    );
+    if info {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    let mut progress = Progress::new();
+    let result = xwa_wiki::download(&site, options, dir, &mut |p| {
+        let line = match p.stage {
+            Stage::Listing => format!("listing the pages: {}", p.pages.0),
+            Stage::Downloading => format!(
+                "downloading: {} of {} pages, {} pictures{}",
+                p.pages.0,
+                p.pages.1,
+                p.pictures.0,
+                p.left
+                    .map_or(String::new(), |t| format!(", {} left", about(t)))
+            ),
+            Stage::Packing => format!("writing the ZIM: {} of {} pages", p.pages.0, p.pages.1),
+        };
+        progress.say(&line);
+        true
+    });
+    progress.clear();
+    let saved = result?;
+    println!(
+        "saved {} ({} pages, {} pictures, {})",
+        saved.path.display(),
+        saved.pages,
+        saved.pictures,
+        xwa_fetch::size_text(saved.size)
+    );
+    if saved.pages_failed + saved.pictures_failed > 0 {
+        println!(
+            "  the wiki could not give {} pages and {} pictures",
+            saved.pages_failed, saved.pictures_failed
+        );
+    }
+    if saved.pictures_missing > 0 {
+        println!(
+            "  {} pictures are missing: {} would not send them. Run this again later to \
+             add them; nothing else is downloaded again.",
+            saved.pictures_missing,
+            saved.refused_by.as_deref().unwrap_or("the server")
+        );
+    }
+    Ok(())
+}
+
 fn copy(file: &Path, to: Option<&Path>) -> CliResult {
     let drives = xwa_fetch::drives::removable();
     let (card, drive) = match to {
@@ -764,8 +865,19 @@ impl Progress {
         } else {
             done as f64 * 100.0 / total as f64
         };
-        let line = format!("{stage}: {pct:.0}%");
-        eprint!("{}", overwrite(&line, self.shown));
+        self.show(&format!("{stage}: {pct:.0}%"));
+    }
+
+    /// Shows a line as it is.
+    fn say(&mut self, line: &str) {
+        if self.enabled && self.last.elapsed() >= Duration::from_millis(100) {
+            self.last = Instant::now();
+            self.show(line);
+        }
+    }
+
+    fn show(&mut self, line: &str) {
+        eprint!("{}", overwrite(line, self.shown));
         let _ = std::io::stderr().flush();
         self.shown = line.chars().count();
     }

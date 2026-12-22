@@ -1,12 +1,13 @@
-//! Read-only access to Kiwix ZIM archives.
+//! Kiwix ZIM archives: reading them, and writing them ([`writer`]).
 //!
-//! Only what the converter needs: the header, the MIME list, directory
+//! Reading has only what the converter needs: the header, the MIME list, directory
 //! entries (by index, in bulk, or by path), clusters and their blobs, and the
 //! title listing. Reads are positional, so one [`Archive`] can be shared by
 //! worker threads.
 
 mod error;
 mod io;
+pub mod writer;
 
 use std::fs::File;
 use std::path::Path;

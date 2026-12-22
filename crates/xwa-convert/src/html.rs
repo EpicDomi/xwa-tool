@@ -6,6 +6,10 @@
 //! navigation boxes, edit chrome, citation markers, reference lists and
 //! lists of external links. Section headings left empty by that are
 //! removed, so "References" and "External links" disappear in any language.
+//!
+//! Pages from other MediaWiki sites (downloaded by `xwa-wiki`) come from
+//! the older parser and, on Fandom, with its own infoboxes, galleries and
+//! tabs, which are read as Wikipedia's kinds of the same things.
 
 use std::collections::HashMap;
 
@@ -377,11 +381,19 @@ fn is_chrome(e: &Element) -> bool {
         "mw-indicators",
         "geo-nondefault",
         "mwe-math-mathml-a11y",
+        "info-icon",
     ];
     if TAGS.contains(&e.name()) {
         return true;
     }
     if e.classes().any(|c| CLASSES.contains(&c)) {
+        return true;
+    }
+    // Fandom's "Quick Answers": questions and answers made by a program
+    // from the article below them.
+    if e.classes()
+        .any(|c| c.starts_with("trfc") || c.starts_with("quick-answers"))
+    {
         return true;
     }
     if e.attr("role") == Some("navigation")
@@ -608,6 +620,14 @@ impl Cx<'_> {
             return;
         }
         self.note_place(e);
+        if has_class(e, "portable-infobox") {
+            self.portable_infobox(node, flow);
+            return;
+        }
+        if e.classes().any(|c| matches!(c, "tabber" | "wds-tabber")) {
+            self.tabs(node, flow);
+            return;
+        }
         match e.name() {
             "p" => {
                 flow.flush();
@@ -638,7 +658,17 @@ impl Cx<'_> {
             }
             "pre" => {
                 let text = tidy_pre(&text_content(node));
-                if !text.is_empty() {
+                if e.classes().next().is_none()
+                    && !text.contains('\n')
+                    && text.chars().count() > PRE_LINE
+                {
+                    // One long line: a sentence someone began with a space,
+                    // which wikis take for this. It would not wrap.
+                    let mut run = Vec::new();
+                    self.inline_children(node, &mut run);
+                    normalize(&mut run);
+                    flow.block(Block::Para(run));
+                } else if !text.is_empty() {
                     flow.block(Block::Pre(text));
                 }
             }
@@ -648,6 +678,10 @@ impl Cx<'_> {
                 let caption = child_elements(node)
                     .find(|(_, ce)| ce.name() == "figcaption")
                     .map(|(c, _)| c);
+                if is_ornament(node, e, caption) {
+                    self.stats.images_skipped += 1;
+                    return;
+                }
                 self.figure(node, caption, flow);
             }
             "br" => flow.run.push(Inline::Break),
@@ -694,7 +728,9 @@ impl Cx<'_> {
                     flow.block(Block::Para(vec![styled(Style::Italic, run)]));
                 }
             }
-            "div" if has_class(e, "gallery") => self.gallery(node, flow),
+            "div" if has_class(e, "gallery") || has_class(e, "wikia-gallery") => {
+                self.gallery(node, flow);
+            }
             "div" if has_class(e, "thumb") => {
                 let caption = node
                     .descendants()
@@ -812,17 +848,22 @@ impl Cx<'_> {
         let mut items = Vec::new();
         let boxes: Vec<NodeRef<Node>> = node
             .descendants()
-            .filter(|d| element(d).is_some_and(|e| has_class(e, "gallerybox")))
+            .filter(|d| {
+                element(d).is_some_and(|e| {
+                    has_class(e, "gallerybox") || has_class(e, "wikia-gallery-item")
+                })
+            })
             .collect();
         for b in boxes {
             let Some((image, _)) = self.image(b, false) else {
                 continue;
             };
             let mut caption = Vec::new();
-            if let Some(t) = b
-                .descendants()
-                .find(|d| element(d).is_some_and(|e| has_class(e, "gallerytext")))
-            {
+            if let Some(t) = b.descendants().find(|d| {
+                element(d).is_some_and(|e| {
+                    has_class(e, "gallerytext") || has_class(e, "lightbox-caption")
+                })
+            }) {
                 self.inline_children(t, &mut caption);
                 normalize(&mut caption);
             }
@@ -969,7 +1010,7 @@ impl Cx<'_> {
             }
             return;
         }
-        if e.attr("role") == Some("presentation") {
+        if e.attr("role") == Some("presentation") || (self.in_cell == 0 && is_layout(node, e)) {
             // A layout table: its cells are ordinary content.
             for row in rows(node) {
                 if let Some(re) = element(&row) {
@@ -1001,19 +1042,7 @@ impl Cx<'_> {
         }
         if self.in_cell > 0 {
             // Nested tables flatten: rows on their own lines, cells separated.
-            let mut run = caption.unwrap_or_default();
-            for (i, row) in table_rows(&table).into_iter().enumerate() {
-                if i > 0 || !run.is_empty() {
-                    run.push(Inline::Break);
-                }
-                for (j, cell) in row.into_iter().enumerate() {
-                    if j > 0 {
-                        run.push(Inline::Text(" · ".into()));
-                    }
-                    run.extend(cell.content.clone());
-                }
-            }
-            flow.run.extend(run);
+            self.table_as_lines(&table, caption.unwrap_or_default(), flow);
             return;
         }
         self.stats.tables += 1;
@@ -1341,29 +1370,221 @@ impl Cx<'_> {
             }
         }
         self.in_cell -= 1;
-        for row in &mut out {
-            if let InfoboxRow::Field { label, value } = row {
-                // Taxoboxes write "Kingdom:"; the reader adds its own separator.
-                // What was before the colon may be a break or a space.
-                trim_trailing(label, ':');
-                trim_end(label);
-                if label.is_empty() {
-                    *row = InfoboxRow::Full(std::mem::take(value));
+        tidy_infobox(out)
+    }
+
+    /// Fandom's infobox (Extension:PortableInfobox). The first is the
+    /// article's infobox, as with Wikipedia's; the others (a creature's
+    /// forms, a weapon's versions) are tables where they stand.
+    fn portable_infobox(&mut self, node: NodeRef<'_, Node>, flow: &mut Flow) {
+        let mut out = Vec::new();
+        self.in_cell += 1;
+        self.portable_rows(node, &mut out);
+        self.in_cell -= 1;
+        let ib = tidy_infobox(out);
+        if ib.rows.is_empty() {
+            return;
+        }
+        if self.infobox.is_none() && self.in_cell == 0 {
+            self.infobox = Some(ib);
+            flow.block(Block::InfoboxRef);
+            return;
+        }
+        let mut cells = Vec::new();
+        let mut rows = 0;
+        for row in ib.rows {
+            let mut cell = |header, colspan, content| {
+                cells.push(Cell {
+                    header,
+                    rowspan: 1,
+                    colspan,
+                    content,
+                });
+            };
+            match row {
+                InfoboxRow::Header(content) => cell(true, 2, content),
+                InfoboxRow::Full(content) => cell(false, 2, content),
+                InfoboxRow::Field { label, value } => {
+                    cell(true, 1, label);
+                    cell(false, 1, value);
+                }
+                InfoboxRow::Image { image, caption } => {
+                    if self.in_cell == 0 {
+                        flow.block(Block::Figure { image, caption });
+                    }
+                    continue;
                 }
             }
+            rows += 1;
         }
-        // Section headers whose rows were all images or empty.
-        let header = |r: Option<&InfoboxRow>| matches!(r, None | Some(InfoboxRow::Header(_)));
-        let keep: Vec<bool> = (0..out.len())
-            .map(|i| i == 0 || !header(out.get(i)) || !header(out.get(i + 1)))
-            .collect();
-        let rows = out
-            .into_iter()
-            .zip(keep)
-            .filter(|(_, k)| *k)
-            .map(|(r, _)| r)
-            .collect();
-        Infobox { rows }
+        if rows == 0 {
+            return;
+        }
+        let table = Table {
+            rows,
+            cols: 2,
+            flags: 0,
+            cells,
+            caption: Vec::new(),
+        };
+        if self.in_cell > 0 {
+            self.table_as_lines(&table, Vec::new(), flow);
+            return;
+        }
+        self.stats.tables += 1;
+        self.tables.push(table);
+        flow.block(Block::TableRef(self.tables.len() as u32 - 1));
+    }
+
+    fn portable_rows(&mut self, node: NodeRef<'_, Node>, out: &mut Vec<InfoboxRow>) {
+        for (c, e) in child_elements(node) {
+            if is_chrome(e) {
+                continue;
+            }
+            let is = |class: &str| has_class(e, class);
+            if is("pi-image") || is("pi-image-collection") || is("pi-media-collection") {
+                // Of pictures behind tabs, the one the page opens with.
+                if let Some((image, _)) = self.image(c, false) {
+                    let caption = with_class(c, "pi-caption")
+                        .first()
+                        .filter(|_| is("pi-image"))
+                        .map_or(Vec::new(), |&c| self.cell_inlines(c));
+                    out.push(InfoboxRow::Image { image, caption });
+                }
+            } else if is("pi-title") || is("pi-header") {
+                let content = self.cell_inlines(c);
+                if !content.is_empty() {
+                    out.push(InfoboxRow::Header(content));
+                }
+            } else if is("pi-data") {
+                let mut part = |class: &str| {
+                    with_class(c, class)
+                        .first()
+                        .map_or(Vec::new(), |&n| self.cell_inlines(n))
+                };
+                let (label, value) = (part("pi-data-label"), part("pi-data-value"));
+                push_field(label, value, out);
+            } else if is("pi-smart-group") {
+                self.portable_columns(
+                    &with_class(c, "pi-smart-data-label"),
+                    &with_class(c, "pi-smart-data-value"),
+                    out,
+                );
+            } else if e.name() == "table" {
+                // A group laid out side by side: labels over their values.
+                for (n, _) in child_elements(c).filter(|(_, ce)| ce.name() == "caption") {
+                    let content = self.cell_inlines(n);
+                    if !content.is_empty() {
+                        out.push(InfoboxRow::Header(content));
+                    }
+                }
+                self.portable_columns(
+                    &with_class(c, "pi-data-label"),
+                    &with_class(c, "pi-data-value"),
+                    out,
+                );
+            } else if is("pi-navigation") {
+                let content = self.cell_inlines(c);
+                if !content.is_empty() {
+                    out.push(InfoboxRow::Full(content));
+                }
+            } else if is("pi-panel") {
+                let names = with_class(c, "pi-section-label");
+                for (i, part) in with_class(c, "pi-section-content").into_iter().enumerate() {
+                    let name = names.get(i).map_or(Vec::new(), |&n| self.cell_inlines(n));
+                    if !name.is_empty() {
+                        out.push(InfoboxRow::Header(name));
+                    }
+                    self.portable_rows(part, out);
+                }
+            } else {
+                self.portable_rows(c, out);
+            }
+        }
+    }
+
+    fn portable_columns(
+        &mut self,
+        labels: &[NodeRef<'_, Node>],
+        values: &[NodeRef<'_, Node>],
+        out: &mut Vec<InfoboxRow>,
+    ) {
+        for (i, &v) in values.iter().enumerate() {
+            let label = labels.get(i).map_or(Vec::new(), |&l| self.cell_inlines(l));
+            let value = self.cell_inlines(v);
+            push_field(label, value, out);
+        }
+    }
+
+    /// Content behind tabs (Fandom's tabs and the Tabber extensions): each
+    /// tab's name, in bold, and what is behind it.
+    fn tabs(&mut self, node: NodeRef<'_, Node>, flow: &mut Flow) {
+        const PANELS: &[&str] = &["wds-tab__content", "tabber__panel", "tabbertab"];
+        const NAMES: &[&str] = &["wds-tabs__tab", "tabber__tab"];
+        // Tabs within tabs are the inner ones' own.
+        let own = |classes: &[&str]| -> Vec<NodeRef<'_, Node>> {
+            node.descendants()
+                .skip(1)
+                .filter(|d| {
+                    element(d).is_some_and(|e| e.classes().any(|c| classes.contains(&c)))
+                        && d.ancestors()
+                            .find(|a| {
+                                element(a).is_some_and(|e| {
+                                    e.classes().any(|c| matches!(c, "tabber" | "wds-tabber"))
+                                })
+                            })
+                            .is_some_and(|a| a.id() == node.id())
+                })
+                .collect()
+        };
+        let panels = own(PANELS);
+        if panels.is_empty() {
+            self.flow_children(node, flow);
+            return;
+        }
+        let names = own(NAMES);
+        for (i, &panel) in panels.iter().enumerate() {
+            let mut name = names.get(i).map_or(Vec::new(), |&n| self.cell_inlines(n));
+            if name.is_empty()
+                && let Some(t) = element(&panel).and_then(|e| {
+                    ["data-mw-tabber-title", "data-title", "title"]
+                        .iter()
+                        .find_map(|a| e.attr(a))
+                })
+            {
+                name = vec![Inline::Text(t.replace('_', " "))];
+                normalize(&mut name);
+            }
+            let mut inner = Flow::default();
+            self.flow_children(panel, &mut inner);
+            let blocks = inner.finish();
+            if blocks.is_empty() {
+                continue;
+            }
+            if panels.len() > 1 && !name.is_empty() {
+                flow.block(Block::Para(vec![styled(Style::Bold, name)]));
+            }
+            for b in blocks {
+                flow.block(b);
+            }
+        }
+    }
+
+    /// A table inside another's cell, or an infobox: its rows on their own
+    /// lines, with their cells separated.
+    fn table_as_lines(&mut self, table: &Table, mut run: Vec<Inline>, flow: &mut Flow) {
+        for (i, row) in table_rows(table).into_iter().enumerate() {
+            if i > 0 || !run.is_empty() {
+                run.push(Inline::Break);
+            }
+            for (j, cell) in row.into_iter().enumerate() {
+                if j > 0 {
+                    run.push(Inline::Text(" · ".into()));
+                }
+                run.extend(cell.content.clone());
+            }
+        }
+        flow.run.extend(run);
     }
 
     fn inline_children(&mut self, node: NodeRef<'_, Node>, out: &mut Vec<Inline>) {
@@ -1737,6 +1958,91 @@ fn clades_in(node: NodeRef<'_, Node>) -> Vec<NodeRef<'_, Node>> {
     }
     walk(node, &mut out);
     out
+}
+
+/// An infobox's rows as they are kept: labels without their colons, and no
+/// headers with nothing under them.
+fn tidy_infobox(mut out: Vec<InfoboxRow>) -> Infobox {
+    for row in &mut out {
+        if let InfoboxRow::Field { label, value } = row {
+            // Taxoboxes write "Kingdom:"; the reader adds its own separator.
+            // What was before the colon may be a break or a space.
+            trim_trailing(label, ':');
+            trim_end(label);
+            if label.is_empty() {
+                *row = InfoboxRow::Full(std::mem::take(value));
+            }
+        }
+    }
+    // Section headers whose rows were all images or empty.
+    let header = |r: Option<&InfoboxRow>| matches!(r, None | Some(InfoboxRow::Header(_)));
+    let keep: Vec<bool> = (0..out.len())
+        .map(|i| i == 0 || !header(out.get(i)) || !header(out.get(i + 1)))
+        .collect();
+    let rows = out
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, k)| *k)
+        .map(|(r, _)| r)
+        .collect();
+    Infobox { rows }
+}
+
+/// What fits across the page of preformatted text, about, in characters.
+const PRE_LINE: usize = 60;
+
+/// Whether a figure is an ornament, such as the emblem in a notice: placed
+/// in the page at a small size, with nothing said about it.
+fn is_ornament(node: NodeRef<'_, Node>, e: &Element, caption: Option<NodeRef<'_, Node>>) -> bool {
+    const SMALL: u32 = 100;
+    e.attr("typeof") == Some("mw:File")
+        && caption.is_none_or(|c| text_content(c).trim().is_empty())
+        && node
+            .descendants()
+            .find_map(|d| element(&d).filter(|e| e.name() == "img"))
+            .is_some_and(|img| {
+                ["width", "height"].iter().all(|a| {
+                    img.attr(a)
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .is_some_and(|v| v <= SMALL)
+                })
+            })
+}
+
+/// Whether a table only puts things side by side, as notices at the top of
+/// articles do: a single row holding paragraphs, lists or pictures, with
+/// nothing that says it is data. (One of words and signs alone may be an
+/// equation, which reads across.)
+fn is_layout(node: NodeRef<'_, Node>, e: &Element) -> bool {
+    let rows = rows(node);
+    let [row] = rows.as_slice() else {
+        return false;
+    };
+    e.classes().next().is_none()
+        && e.attr("border").is_none_or(|b| b.trim() == "0")
+        && child_elements(*row).all(|(_, ce)| ce.name() == "td")
+        && !child_elements(node).any(|(_, ce)| ce.name() == "caption")
+        && row
+            .descendants()
+            .any(|d| element(&d).is_some_and(|de| is_block_tag(de.name()) || de.name() == "img"))
+}
+
+/// The descendants of `node` with a class.
+fn with_class<'a>(node: NodeRef<'a, Node>, class: &str) -> Nodes<'a> {
+    node.descendants()
+        .filter(|d| element(d).is_some_and(|e| has_class(e, class)))
+        .collect()
+}
+
+fn push_field(label: Vec<Inline>, value: Vec<Inline>, out: &mut Vec<InfoboxRow>) {
+    if value.is_empty() {
+        return;
+    }
+    out.push(if label.is_empty() {
+        InfoboxRow::Full(value)
+    } else {
+        InfoboxRow::Field { label, value }
+    });
 }
 
 fn rows(table: NodeRef<'_, Node>) -> Vec<NodeRef<'_, Node>> {
@@ -3170,5 +3476,193 @@ mod formula_tests {
             ]
         );
         assert_eq!((x.stats.formulas, x.stats.formulas_drawn), (3, 2));
+    }
+}
+
+#[cfg(test)]
+mod fandom_tests {
+    use super::*;
+
+    fn text(s: &str) -> Inline {
+        Inline::Text(s.to_string())
+    }
+
+    /// Knows every picture by its number: `7.png` is picture 7.
+    struct Pictures;
+
+    impl Resolver for Pictures {
+        fn article(&self, _: &str) -> Option<u32> {
+            None
+        }
+
+        fn image(&self, path: &str) -> Option<u32> {
+            path.strip_suffix(".png")?.parse().ok()
+        }
+    }
+
+    fn fandom(body: &str) -> Extracted {
+        let html = format!("<body><div class=\"mw-parser-output\">{body}</div></body>");
+        extract(&html, "Paul", "Paul", 0, &Pictures)
+    }
+
+    #[test]
+    fn fandom_infoboxes_are_read_as_infoboxes() {
+        let x = fandom(
+            r##"<aside role="region" class="portable-infobox pi-background">
+            <h2 class="pi-item pi-title" data-source="name">Paul Atreides</h2>
+            <div class="pi-image-collection wds-tabber"><div class="wds-tabs__wrapper"><ul class="wds-tabs">
+              <li class="wds-tabs__tab"><span class="wds-tabs__tab-label">Book</span></li>
+              <li class="wds-tabs__tab"><span class="wds-tabs__tab-label">Film</span></li></ul></div>
+              <div class="wds-tab__content"><figure class="pi-item pi-image"><img src="7.png"></figure></div>
+              <div class="wds-tab__content"><figure class="pi-item pi-image"><img src="8.png"></figure></div></div>
+            <figure class="pi-item pi-image"><a><img src="9.png"></a><figcaption class="pi-item-spacing pi-caption">In <i>Dune</i></figcaption></figure>
+            <div class="pi-item pi-data" data-source="alias"><h3 class="pi-data-label">Aliases:</h3>
+              <div class="pi-data-value pi-font"><ul><li>Usul<sup class="reference">[1]</sup></li><li>Muad'Dib</li></ul></div></div>
+            <section class="pi-item pi-group"><h2 class="pi-item pi-header">Empty</h2></section>
+            <section class="pi-item pi-group"><h2 class="pi-item pi-header">Political</h2>
+              <div class="pi-item pi-data"><h3 class="pi-data-label">Tenure</h3><div class="pi-data-value">10196 AG</div></div></section>
+            <section class="pi-item pi-group"><table class="pi-horizontal-group"><caption class="pi-header">Behind the Scenes</caption>
+              <thead><tr><th class="pi-data-label">First</th><th class="pi-data-label">Last</th></tr></thead>
+              <tbody><tr><td class="pi-data-value">Dune</td><td class="pi-data-value">Children</td></tr></tbody></table></section>
+            <section class="pi-item pi-smart-group"><section class="pi-smart-group-head"><h3 class="pi-smart-data-label">Hair</h3></section>
+              <section class="pi-smart-group-body"><div class="pi-smart-data-value">Black</div></section></section>
+            </aside><p>Paul was a duke.</p>"##,
+        );
+        let ib = x.article.infobox.expect("an infobox");
+        let field = |l: &str, v: Vec<Inline>| InfoboxRow::Field {
+            label: vec![text(l)],
+            value: v,
+        };
+        let header = |t: &str| InfoboxRow::Header(vec![text(t)]);
+        assert_eq!(
+            ib.rows,
+            [
+                header("Paul Atreides"),
+                InfoboxRow::Image {
+                    image: 0,
+                    caption: Vec::new()
+                },
+                InfoboxRow::Image {
+                    image: 1,
+                    caption: vec![text("In "), styled(Style::Italic, vec![text("Dune")])]
+                },
+                field(
+                    "Aliases",
+                    vec![text("• Usul"), Inline::Break, text("• Muad'Dib")]
+                ),
+                header("Political"),
+                field("Tenure", vec![text("10196 AG")]),
+                header("Behind the Scenes"),
+                field("First", vec![text("Dune")]),
+                field("Last", vec![text("Children")]),
+                field("Hair", vec![text("Black")]),
+            ]
+        );
+        let keys: Vec<u32> = x.images.iter().map(|i| i.key).collect();
+        assert_eq!(
+            keys,
+            [7, 9],
+            "the picture the page opens with, of those behind tabs"
+        );
+        assert_eq!(
+            x.article.body,
+            [
+                Block::InfoboxRef,
+                Block::Para(vec![text("Paul was a duke.")])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_that_only_lays_out_is_text() {
+        let x = fandom(
+            r#"<div style="border: 2px solid"><table style="margin:0 auto;"><tbody><tr>
+            <td><figure class="mw-halign-left" typeof="mw:File"><img src="3.png" width="50" height="50"></figure></td>
+            <td><b>From the books.</b><br><small>Elsewhere:</small><div><p>The film</p></div></td></tr></tbody></table></div>
+            <table border="1"><tr><td>1</td><td><p>2</p></td></tr></table>
+            <table><tr><td>H</td><td>→</td><td>He</td></tr></table>"#,
+        );
+        assert_eq!(
+            x.article.tables.len(),
+            2,
+            "one with a border, and an equation"
+        );
+        assert!(x.images.is_empty(), "the emblem is an ornament");
+        assert_eq!(
+            x.article.body[..2],
+            [
+                Block::Para(vec![
+                    styled(Style::Bold, vec![text("From the books.")]),
+                    Inline::Break,
+                    text("Elsewhere:")
+                ]),
+                Block::Para(vec![text("The film")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sentence_that_began_with_a_space_wraps() {
+        let long = "For adaptions and canon equivalents, see the page of that name, ".repeat(2);
+        let x = fandom(&format!(
+            "<pre>{long}<a>Alia</a></pre><pre>let x = 1;</pre><pre>{long}\n{long}</pre>"
+        ));
+        assert_eq!(
+            x.article.body[0],
+            Block::Para(vec![text(&format!("{long}Alia"))])
+        );
+        assert_eq!(x.article.body[1], Block::Pre("let x = 1;".into()));
+        assert!(matches!(x.article.body[2], Block::Pre(_)));
+    }
+
+    #[test]
+    fn more_fandom_infoboxes_are_tables() {
+        let form = |name: &str| {
+            format!(
+                r#"<aside class="portable-infobox"><h2 class="pi-title">{name}</h2>
+                <div class="pi-item pi-data"><h3 class="pi-data-label">Size</h3><div class="pi-data-value">Big</div></div></aside>"#
+            )
+        };
+        let x = fandom(&format!("{}<p>Text.</p>{}", form("Larva"), form("Worm")));
+        assert_eq!(x.article.infobox.as_ref().unwrap().rows.len(), 2);
+        let [t] = x.article.tables.as_slice() else {
+            panic!("one table")
+        };
+        assert_eq!((t.rows, t.cols, t.cells.len()), (2, 2, 3));
+        assert_eq!(t.cells[0].content, [text("Worm")]);
+        assert_eq!(t.cells[0].colspan, 2);
+        assert!(xwa_format::content::text_problems(&x.article).is_empty());
+    }
+
+    #[test]
+    fn fandom_galleries_tabs_and_quick_answers() {
+        let x = fandom(
+            r#"<section class="trfc161"><h3>Quick Answers</h3><details><summary><b>Who is he?</b></summary>A guess.</details></section>
+            <div class="wikia-gallery wikia-gallery-captions-left"><div class="wikia-gallery-caption"></div>
+              <div class="wikia-gallery-item"><div class="thumb"><div class="gallery-image-wrapper"><a class="image lightbox"><img src="1.png"></a></div></div><div class="lightbox-caption">Art by <b>S. I.</b></div></div>
+              <div class="wikia-gallery-item"><div class="thumb"><a class="image"><img src="2.png"></a></div></div></div>
+            <div class="tabber wds-tabber"><div class="wds-tabs__wrapper"><ul class="wds-tabs"><li class="wds-tabs__tab"><div class="wds-tabs__tab-label"><a>Book</a></div></li><li class="wds-tabs__tab"><div class="wds-tabs__tab-label"><a>Film</a></div></li></ul></div>
+              <div class="wds-tab__content"><p>He wins.</p></div><div class="wds-tab__content"><p>He sees.</p>
+                <div class="tabber"><section class="tabber__section"><article class="tabber__panel" data-mw-tabber-title="Only"><p>One.</p></article></section></div></div></div>"#,
+        );
+        let para = |t: &str| Block::Para(vec![text(t)]);
+        let bold = |t: &str| Block::Para(vec![styled(Style::Bold, vec![text(t)])]);
+        assert_eq!(
+            x.article.body,
+            [
+                Block::Gallery(vec![
+                    (
+                        0,
+                        vec![text("Art by "), styled(Style::Bold, vec![text("S. I.")])]
+                    ),
+                    (1, Vec::new())
+                ]),
+                bold("Book"),
+                para("He wins."),
+                bold("Film"),
+                para("He sees."),
+                para("One."),
+            ]
+        );
     }
 }

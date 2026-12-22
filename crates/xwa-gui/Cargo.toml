@@ -16,6 +16,7 @@ xwa-format.workspace = true
 xwa-convert.workspace = true
 xwa-fetch.workspace = true
 xwa-flash.workspace = true
+xwa-wiki.workspace = true
 dirs.workspace = true
 iced = { workspace = true, features = ["tokio", "canvas", "image-without-codecs"] }
 image.workspace = true
